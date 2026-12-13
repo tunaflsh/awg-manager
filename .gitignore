@@ -1,0 +1,5 @@
+/awg-manager
+/dist/
+coverage.out
+*.test
+.env

@@ -1,0 +1,78 @@
+# Example awg-manager configuration
+# Copy to /etc/awg-manager/config.toml (or run `awg-manager init`) and customize.
+
+[server]
+interface = "awg0"                  # AmneziaWG interface name (1..15 chars)
+subnet = "10.9.0.0/24"              # IPv4 VPN subnet (.1 assigned to server, .2..254 to peers)
+listen_port = 51820                 # UDP listen port
+mtu = 1280                          # 1280 is safe for IPv6 outer transport encapsulation
+endpoint = "vpn.example.org"        # Public hostname or IP clients connect to (without port)
+state_dir = "/var/lib/awg-manager"  # Machine-local keys and peer registry (chmod 0700)
+awg_dir = "/etc/amnezia/amneziawg"  # Directory where <interface>.conf is rendered for awg-quick
+
+[client_defaults]
+dns = ["9.9.9.9"]                   # DNS servers pushed to clients
+allowed_ips = ["0.0.0.0/0", "::/0"] # Default routes pushed to clients (overridable per peer)
+persistent_keepalive = 25           # Keepalive seconds (0 to omit)
+use_preshared_key = true            # Generate a per-peer preshared key by default
+
+[obfuscation]
+# Generate a fresh seed with: awg-manager seed
+# S1, S2, and H1..H4 are deterministically derived from seed unless overridden below.
+seed = "REPLACE_WITH_OUTPUT_OF_AWG_MANAGER_SEED"
+jc = 2
+jmin = 16
+jmax = 96
+
+# Optional explicit overrides:
+# s1 = 42
+# s2 = 88
+# h1 = 100001
+# h2 = 100002
+# h3 = 100003
+# h4 = 100004
+
+# Optional AmneziaWG 1.5 / 2.0 extensions:
+# s3 = 0
+# s4 = 0
+# i1 = ""
+
+[ddns]
+enabled = false                     # Set true to enable built-in dynamic DNS updates
+provider = "duckdns"
+domains = ["myhost"]                # DuckDNS subdomain(s) without .duckdns.org
+ip_family = "ipv6"                  # "ipv6", "ipv4", or "dual"
+interface = ""                      # Optional NIC filter (e.g. "eth0", "wlan0")
+prefer_stable_ipv6 = true           # Prefer non-temporary (non-privacy-extension) global IPv6
+refresh_interval = "1h"
+retry_interval = "30s"
+service_scope = "system"            # "system" (recommended) or "user" (for interactive pass/GPG)
+
+[ddns.token]
+# Configure exactly ONE token source when ddns.enabled = true:
+#
+# Option 1 (Recommended on production/unattended systemd servers): systemd-creds
+#   printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=duckdns-token - /etc/credstore.encrypted/duckdns-token
+# credential = "duckdns-token"
+# credential_path = "/etc/credstore.encrypted/duckdns-token"  # optional override
+#
+# Option 2: Root-only token file (chmod 0600)
+# file = "/etc/awg-manager/duckdns.token"
+#
+# Option 3: Environment variable
+# env = "DUCKDNS_TOKEN"
+#
+# Option 4: External password manager command (typically with service_scope = "user")
+# command = ["pass", "show", "duckdns.org/example"]
+# command_regex = '(?m)^token:\s*(.+)$'
+
+[host]
+firewall = "firewalld"              # "firewalld" or "none"
+firewall_zone = "home"              # firewalld zone to open listen_port/udp, enable masquerade, and attach interface
+ip_forward_v4 = true                # Enable net.ipv4.ip_forward = 1
+ip_forward_v6 = false               # Optionally enable net.ipv6.conf.all.forwarding = 1
+
+[host.ipv6_token]
+enabled = false                     # Optionally configure a static IPv6 interface ID via NetworkManager
+interface = ""                      # e.g. "eth0" or "wlan0"
+token = ""                          # e.g. "::a1b2:c3d4:e5f6:7890"
