@@ -21,7 +21,20 @@ func newInitCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Generate a starter config.toml with a fresh cryptographic seed",
-		Args:  cobra.NoArgs,
+		Long: `Write a starter TOML configuration file populated with defaults and a fresh
+256-bit cryptographic seed for deriving AmneziaWG obfuscation parameters.
+
+Target path:
+  - --config PATH, if specified
+  - /etc/awg-manager/config.toml when run as root (sudo)
+  - $XDG_CONFIG_HOME/awg-manager/config.toml (or ~/.config/awg-manager/config.toml) otherwise
+
+This command only writes config.toml and refuses to overwrite an existing file
+unless --force is passed. It does not generate WireGuard keys or modify firewall,
+network, or systemd state; run "sudo awg-manager setup" after reviewing the file.`,
+		Example: `  sudo awg-manager init --endpoint vpn.example.org
+  sudo awg-manager init --endpoint myhost.duckdns.org --ddns-domain myhost`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			target := app.ConfigPath
 			if target == "" {

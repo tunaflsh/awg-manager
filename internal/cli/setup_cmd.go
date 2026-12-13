@@ -20,7 +20,14 @@ func newSetupCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Reconcile config-driven runtime host state (IPv6 token, firewalld, and AmneziaWG sync)",
-		Args:  cobra.NoArgs,
+		Long: `Idempotently apply the config-dependent host settings from config.toml:
+  1. Configure NetworkManager's static IPv6 interface ID token (if [host.ipv6_token] is enabled).
+  2. Open server.listen_port/udp, enable masquerade, and attach the interface in firewalld.
+  3. Generate server keys (if missing), render <awg_dir>/<interface>.conf, and start or hot-sync awg-quick@<interface>.
+
+Use --dry-run to preview planned changes without modifying the host.
+Run "sudo systemctl enable awg-quick@<interface>" afterwards to start the VPN at boot.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !app.DryRun {
 				if err := sysutil.RequireRoot(); err != nil {

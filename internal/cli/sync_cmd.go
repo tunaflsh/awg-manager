@@ -15,7 +15,13 @@ func newSyncCmd(app *App) *cobra.Command {
 	return &cobra.Command{
 		Use:   "sync",
 		Short: "Render server AmneziaWG config and hot-sync or restart the interface",
-		Args:  cobra.NoArgs,
+		Long: `Generate server keys if missing, atomically render <awg_dir>/<interface>.conf
+(mode 0600) from config.toml and state.json, and apply it to the live interface.
+
+If awg-quick@<interface> is already active with matching IP and MTU, peers and
+obfuscation parameters are applied without downtime via "awg syncconf".
+Otherwise, awg-quick@<interface> is restarted via systemctl.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !app.DryRun {
 				if err := sysutil.RequireRoot(); err != nil {
