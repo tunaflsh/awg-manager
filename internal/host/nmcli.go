@@ -55,6 +55,34 @@ func ApplyIPv6Token(ctx context.Context, runner sysutil.Runner, tokCfg config.IP
 	}, nil
 }
 
+// CheckIPv6Token inspects the active NetworkManager IPv6 token configuration for doctor diagnostics.
+func CheckIPv6Token(ctx context.Context, runner sysutil.Runner, tokCfg config.IPv6TokenConfig) CheckResult {
+	if !tokCfg.Enabled {
+		return CheckResult{Name: "ipv6-token", Status: "pass", Detail: "disabled in config"}
+	}
+	conn, err := activeNMConnectionForDevice(ctx, runner, tokCfg.Interface)
+	if err != nil {
+		return CheckResult{Name: "ipv6-token", Status: "fail", Detail: err.Error()}
+	}
+	wantTok := tokCfg.NormalizedToken()
+	curMode, curTok, err := currentNMIPv6Token(ctx, runner, conn)
+	if err != nil {
+		return CheckResult{Name: "ipv6-token", Status: "fail", Detail: err.Error()}
+	}
+	if curMode != "eui64" || curTok != wantTok {
+		return CheckResult{
+			Name:   "ipv6-token",
+			Status: "warn",
+			Detail: fmt.Sprintf("connection %q has mode=%q token=%q (want eui64 %s; run `sudo awg-manager setup`)", conn, curMode, curTok, wantTok),
+		}
+	}
+	return CheckResult{
+		Name:   "ipv6-token",
+		Status: "pass",
+		Detail: fmt.Sprintf("connection %q (%s) uses eui64 token %s", conn, tokCfg.Interface, wantTok),
+	}
+}
+
 func activeNMConnectionForDevice(ctx context.Context, runner sysutil.Runner, device string) (string, error) {
 	out, err := runner.Output(ctx, "nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active")
 	if err != nil {

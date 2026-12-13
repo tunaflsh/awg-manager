@@ -13,15 +13,13 @@ import (
 
 func newSetupCmd(app *App) *cobra.Command {
 	var (
-		skipSysctl   bool
 		skipNM       bool
 		skipFirewall bool
-		skipSystemd  bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "Idempotently configure host networking, firewall, AmneziaWG service, and DDNS",
+		Short: "Reconcile config-driven runtime host state (IPv6 token, firewalld, and AmneziaWG sync)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !app.DryRun {
@@ -29,19 +27,15 @@ func newSetupCmd(app *App) *cobra.Command {
 					return err
 				}
 			}
-			cfg, cfgPath, err := app.loadConfig()
+			cfg, _, err := app.loadConfig()
 			if err != nil {
 				return err
 			}
 			store := state.NewStore(cfg.Server.StateDir)
 			outcomes, err := host.Setup(cmd.Context(), app.Runner, app.Inspector, cfg, store, host.SetupOptions{
-				ConfigPath:   cfgPath,
-				BinaryPath:   currentBinaryPath(),
 				DryRun:       app.DryRun,
-				SkipSysctl:   skipSysctl,
 				SkipNM:       skipNM,
 				SkipFirewall: skipFirewall,
-				SkipSystemd:  skipSystemd,
 			})
 			if err != nil {
 				return err
@@ -59,9 +53,7 @@ func newSetupCmd(app *App) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&skipSysctl, "skip-sysctl", false, "skip sysctl IP forwarding setup")
 	cmd.Flags().BoolVar(&skipNM, "skip-nm", false, "skip NetworkManager IPv6 token setup")
 	cmd.Flags().BoolVar(&skipFirewall, "skip-firewall", false, "skip firewalld setup")
-	cmd.Flags().BoolVar(&skipSystemd, "skip-systemd", false, "skip systemd unit enablement and DDNS service setup")
 	return cmd
 }

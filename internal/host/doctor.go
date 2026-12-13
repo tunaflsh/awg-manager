@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/tunaflsh/awg-manager/internal/awg"
@@ -15,6 +16,8 @@ import (
 	"github.com/tunaflsh/awg-manager/internal/sysutil"
 )
 
+const defaultProcIPForwardV4 = "/proc/sys/net/ipv4/ip_forward"
+
 // CheckResult represents a single read-only diagnostic check from `doctor`.
 type CheckResult struct {
 	Name   string `json:"name"`
@@ -24,11 +27,11 @@ type CheckResult struct {
 
 // DoctorOptions configures diagnostic checks.
 type DoctorOptions struct {
-	SysctlPaths SysctlPaths
+	ProcIPForwardV4 string
 }
 
-// Doctor runs read-only health checks across binaries, kernel sysctl, AmneziaWG state/service,
-// firewall rules, and DDNS configuration.
+// Doctor runs read-only health checks across binaries, kernel forwarding, AmneziaWG state/service,
+// firewall rules, NetworkManager IPv6 token, and DDNS configuration.
 func Doctor(
 	ctx context.Context,
 	runner sysutil.Runner,
@@ -38,8 +41,9 @@ func Doctor(
 	store *state.Store,
 	opts DoctorOptions,
 ) []CheckResult {
-	if opts.SysctlPaths.ProcV4 == "" {
-		opts.SysctlPaths = DefaultSysctlPaths()
+	procForwardV4 := opts.ProcIPForwardV4
+	if procForwardV4 == "" {
+		procForwardV4 = defaultProcIPForwardV4
 	}
 
 	var checks []CheckResult
@@ -69,13 +73,11 @@ func Doctor(
 		})
 	}
 
-	// 2. Kernel IP forwarding
-	if cfg.Host.ForwardV4() || cfg.Host.IPForwardV6 {
-		if checkLiveForwarding(cfg.Host, opts.SysctlPaths) {
-			checks = append(checks, CheckResult{Name: "ip-forward", Status: "pass", Detail: "kernel IP forwarding matches config"})
-		} else {
-			checks = append(checks, CheckResult{Name: "ip-forward", Status: "fail", Detail: "kernel IP forwarding is disabled (run `sudo awg-manager setup`)"})
-		}
+	// 2. Kernel IPv4 forwarding (normally enabled via /usr/lib/sysctl.d/30-awg-manager.conf)
+	if raw, err := os.ReadFile(procForwardV4); err == nil && strings.TrimSpace(string(raw)) == "1" {
+		checks = append(checks, CheckResult{Name: "ip-forward", Status: "pass", Detail: "net.ipv4.ip_forward = 1"})
+	} else {
+		checks = append(checks, CheckResult{Name: "ip-forward", Status: "fail", Detail: "net.ipv4.ip_forward is not enabled (install sysctl.d/30-awg-manager.conf and run `sysctl --system`)"})
 	}
 
 	// 3. State store
@@ -140,8 +142,11 @@ func Doctor(
 		}
 	}
 
-	// 6. Firewall
+	// 6. Firewall & NetworkManager IPv6 token
 	checks = append(checks, CheckFirewall(ctx, runner, cfg))
+	if cfg.Host.IPv6Token.Enabled {
+		checks = append(checks, CheckIPv6Token(ctx, runner, cfg.Host.IPv6Token))
+	}
 
 	// 7. DDNS
 	if cfg.DDNS.Enabled {
@@ -156,14 +161,6 @@ func Doctor(
 			})
 		}
 		checks = append(checks, checkDDNSToken(cfg.DDNS.Token))
-
-		if cfg.DDNS.ServiceScope == "system" {
-			if runner.Run(ctx, "systemctl", "is-active", "--quiet", DDNSServiceName) == nil {
-				checks = append(checks, CheckResult{Name: "ddns-service", Status: "pass", Detail: DDNSServiceName + " is active"})
-			} else {
-				checks = append(checks, CheckResult{Name: "ddns-service", Status: "warn", Detail: DDNSServiceName + " is not active"})
-			}
-		}
 	}
 
 	return checks
@@ -172,15 +169,21 @@ func Doctor(
 func checkDDNSToken(t config.TokenConfig) CheckResult {
 	switch {
 	case t.Credential != "":
-		credPath := t.EffectiveCredentialPath()
-		if _, err := os.Stat(credPath); err != nil {
-			return CheckResult{
-				Name:   "ddns-token",
-				Status: "warn",
-				Detail: fmt.Sprintf("encrypted credential %s not found (create with `systemd-creds encrypt --name=%s`)", credPath, t.Credential),
+		sysPath := filepath.Join("/etc/credstore.encrypted", t.Credential)
+		if _, err := os.Stat(sysPath); err == nil {
+			return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", sysPath)}
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			userPath := filepath.Join(home, ".config", "credstore.encrypted", t.Credential)
+			if _, err := os.Stat(userPath); err == nil {
+				return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted user credential present at %s", userPath)}
 			}
 		}
-		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", credPath)}
+		return CheckResult{
+			Name:   "ddns-token",
+			Status: "warn",
+			Detail: fmt.Sprintf("encrypted credential %q not found in /etc/credstore.encrypted or ~/.config/credstore.encrypted", t.Credential),
+		}
 	case t.File != "":
 		info, err := os.Stat(t.File)
 		if err != nil {

@@ -106,14 +106,3 @@ func wrapPermHint(err error) error {
 	}
 	return err
 }
-
-func currentBinaryPath() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return "/usr/bin/awg-manager"
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		return resolved
-	}
-	return exe
-}

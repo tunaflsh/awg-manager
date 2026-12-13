@@ -46,15 +46,13 @@ interface = ""                      # Optional NIC filter (e.g. "eth0", "wlan0")
 prefer_stable_ipv6 = true           # Prefer non-temporary (non-privacy-extension) global IPv6
 refresh_interval = "1h"
 retry_interval = "30s"
-service_scope = "system"            # "system" (recommended) or "user" (for interactive pass/GPG)
 
 [ddns.token]
 # Configure exactly ONE token source when ddns.enabled = true:
 #
-# Option 1 (Recommended on production/unattended systemd servers): systemd-creds
-#   printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=duckdns-token - /etc/credstore.encrypted/duckdns-token
-# credential = "duckdns-token"
-# credential_path = "/etc/credstore.encrypted/duckdns-token"  # optional override
+# Option 1 (Recommended): systemd-creds (matches LoadCredentialEncrypted=awg-manager.ddns-token)
+#   printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=awg-manager.ddns-token - /etc/credstore.encrypted/awg-manager.ddns-token
+# credential = "awg-manager.ddns-token"
 #
 # Option 2: Root-only token file (chmod 0600)
 # file = "/etc/awg-manager/duckdns.token"
@@ -62,15 +60,13 @@ service_scope = "system"            # "system" (recommended) or "user" (for inte
 # Option 3: Environment variable
 # env = "DUCKDNS_TOKEN"
 #
-# Option 4: External password manager command (typically with service_scope = "user")
+# Option 4: External command (e.g. pass with the user systemd service)
 # command = ["pass", "show", "duckdns.org/example"]
 # command_regex = '(?m)^token:\s*(.+)$'
 
 [host]
 firewall = "firewalld"              # "firewalld" or "none"
 firewall_zone = "home"              # firewalld zone to open listen_port/udp, enable masquerade, and attach interface
-ip_forward_v4 = true                # Enable net.ipv4.ip_forward = 1
-ip_forward_v6 = false               # Optionally enable net.ipv6.conf.all.forwarding = 1
 
 [host.ipv6_token]
 enabled = false                     # Optionally configure a static IPv6 interface ID via NetworkManager

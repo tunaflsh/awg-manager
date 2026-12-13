@@ -11,19 +11,17 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tunaflsh/awg-manager/internal/ddns"
-	"github.com/tunaflsh/awg-manager/internal/host"
 )
 
 func newDDNSCmd(app *App) *cobra.Command {
 	ddnsCmd := &cobra.Command{
 		Use:   "ddns",
-		Short: "Run and manage the built-in dynamic DNS updater",
+		Short: "Run and inspect the built-in dynamic DNS updater",
 	}
 	ddnsCmd.AddCommand(
 		newDDNSRunCmd(app),
 		newDDNSOnceCmd(app),
 		newDDNSStatusCmd(app),
-		newDDNSUnitCmd(app),
 	)
 	return ddnsCmd
 }
@@ -112,7 +110,6 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 				"ip_family":          cfg.DDNS.IPFamily,
 				"interface":          cfg.DDNS.Interface,
 				"prefer_stable_ipv6": cfg.DDNS.PreferStable(),
-				"service_scope":      cfg.DDNS.ServiceScope,
 				"token_source":       tokens.SourceDescription(),
 				"addresses":          addrs,
 			}
@@ -130,7 +127,6 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			if cfg.DDNS.Interface != "" {
 				fmt.Fprintf(app.Stdout, "interface:     %s\n", cfg.DDNS.Interface)
 			}
-			fmt.Fprintf(app.Stdout, "service_scope: %s\n", cfg.DDNS.ServiceScope)
 			fmt.Fprintf(app.Stdout, "token_source:  %s\n", tokens.SourceDescription())
 			if addrErr != nil {
 				fmt.Fprintf(app.Stdout, "detected_ip:   error: %v\n", addrErr)
@@ -145,49 +141,4 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			return nil
 		},
 	}
-}
-
-func newDDNSUnitCmd(app *App) *cobra.Command {
-	var (
-		systemScope bool
-		userScope   bool
-		binaryPath  string
-	)
-	cmd := &cobra.Command{
-		Use:   "unit",
-		Short: "Print a systemd service unit for `awg-manager ddns run`",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if systemScope && userScope {
-				return fmt.Errorf("--system and --user are mutually exclusive")
-			}
-			cfg, cfgPath, err := app.loadConfig()
-			if err != nil {
-				return err
-			}
-			scope := cfg.DDNS.ServiceScope
-			if systemScope {
-				scope = "system"
-			} else if userScope {
-				scope = "user"
-			}
-			bin := binaryPath
-			if bin == "" {
-				bin = currentBinaryPath()
-			}
-			unit := host.RenderDDNSUnit(host.DDNSUnitOptions{
-				BinaryPath: bin,
-				ConfigPath: cfgPath,
-				Scope:      scope,
-				Domains:    cfg.DDNS.Domains,
-				Token:      cfg.DDNS.Token,
-			})
-			_, err = fmt.Fprint(app.Stdout, unit)
-			return err
-		},
-	}
-	cmd.Flags().BoolVar(&systemScope, "system", false, "render a system-level systemd unit")
-	cmd.Flags().BoolVar(&userScope, "user", false, "render a user-level systemd unit (for pass/GPG workflows)")
-	cmd.Flags().StringVar(&binaryPath, "binary", "", "override ExecStart binary path (defaults to current executable)")
-	return cmd
 }

@@ -22,9 +22,6 @@ func TestParseValidMinimalAndTemplate(t *testing.T) {
 	if !cfg.ClientDefaults.UsePSK() {
 		t.Fatalf("expected UsePSK default true")
 	}
-	if !cfg.Host.ForwardV4() {
-		t.Fatalf("expected ForwardV4 default true")
-	}
 }
 
 func TestParseValidationErrors(t *testing.T) {
@@ -71,7 +68,7 @@ seed = "deadbeef"
 enabled = true
 domains = ["example"]
 [ddns.token]
-credential = "duckdns-token"
+credential = "awg-manager.ddns-token"
 env = "DUCKDNS_TOKEN"
 `,
 			wantSub: "exactly one",
@@ -132,9 +129,8 @@ seed = "abcdef"
 enabled = true
 domains = ["host1", "host2"]
 ip_family = "dual"
-service_scope = "system"
 [ddns.token]
-credential = "duckdns-token"
+credential = "awg-manager.ddns-token"
 
 [host.ipv6_token]
 enabled = true
@@ -147,9 +143,6 @@ token = "1234:5678:9abc:def0"
 	}
 	if got := cfg.Host.IPv6Token.NormalizedToken(); got != "::1234:5678:9abc:def0" {
 		t.Fatalf("NormalizedToken = %q, want ::1234:5678:9abc:def0", got)
-	}
-	if got := cfg.DDNS.Token.EffectiveCredentialPath(); got != "/etc/credstore.encrypted/duckdns-token" {
-		t.Fatalf("EffectiveCredentialPath = %q", got)
 	}
 }
 
@@ -166,12 +159,10 @@ func TestResolvePathPrecedence(t *testing.T) {
 	t.Setenv("AWG_MANAGER_CONFIG", "")
 	t.Setenv("XDG_CONFIG_HOME", tmp)
 
-	// Explicit always wins.
 	if got, err := ResolvePath("/custom/config.toml"); err != nil || got != "/custom/config.toml" {
 		t.Fatalf("explicit ResolvePath = (%q, %v)", got, err)
 	}
 
-	// Env wins over search paths.
 	t.Setenv("AWG_MANAGER_CONFIG", "/env/config.toml")
 	if got, err := ResolvePath(""); err != nil || got != "/env/config.toml" {
 		t.Fatalf("env ResolvePath = (%q, %v)", got, err)

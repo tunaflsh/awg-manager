@@ -4,7 +4,7 @@ CLI and dynamic DNS daemon for running an [AmneziaWG](https://docs.amnezia.org/d
 
 - Manages server keys, peers, obfuscation parameters (`S1`/`S2`/`H1`–`H4`, optional `S3`/`S4`/`I1`–`I5`), and live `awg syncconf` updates.
 - Exports client configs and terminal/PNG QR codes.
-- Includes a Netlink-driven DuckDNS daemon and idempotent host setup (`sysctl`, `firewalld`, NetworkManager IPv6 token, `systemd`).
+- Includes a Netlink-driven DuckDNS daemon and runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync).
 
 ## Requirements
 
@@ -15,8 +15,13 @@ CLI and dynamic DNS daemon for running an [AmneziaWG](https://docs.amnezia.org/d
 
 ```bash
 make build
-sudo make install
+sudo make install PREFIX=/usr
+sudo systemd-tmpfiles --create
+sudo sysctl --system
+sudo systemctl daemon-reload
 ```
+
+(When installed via a distribution package, `tmpfiles.d`, `sysctl.d`, and `systemd` hooks run automatically.)
 
 ## Quickstart
 
@@ -25,9 +30,10 @@ sudo make install
 sudo awg-manager init --endpoint vpn.example.org
 sudo $EDITOR /etc/awg-manager/config.toml
 
-# 2. Preview and apply host setup
+# 2. Preview and apply runtime host setup (IPv6 token, firewalld, awg0 config)
 sudo awg-manager setup --dry-run
 sudo awg-manager setup
+sudo systemctl enable --now awg-quick@awg0
 
 # 3. Add a peer and scan its QR code
 sudo awg-manager peer add phone
@@ -48,10 +54,10 @@ Keys and peer state are stored separately in `/var/lib/awg-manager/state.json` (
 
 Enable `[ddns]` in `config.toml` and configure one token source under `[ddns.token]`: `credential` (`systemd-creds`), `file`, `env`, or `command`.
 
-Using `systemd-creds`:
+Both `awg-manager-ddns.service` units ship with `LoadCredentialEncrypted=awg-manager.ddns-token` (ignored if absent):
 
 ```bash
-printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=duckdns-token - /etc/credstore.encrypted/duckdns-token
+printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=awg-manager.ddns-token - /etc/credstore.encrypted/awg-manager.ddns-token
 ```
 
 ```toml
@@ -60,10 +66,14 @@ enabled = true
 domains = ["myhost"]
 
 [ddns.token]
-credential = "duckdns-token"
+credential = "awg-manager.ddns-token"
 ```
 
-Run `sudo awg-manager setup` to install and start `awg-manager-ddns.service`. For user-scoped services (e.g. `pass`), set `service_scope = "user"` and install the output of `awg-manager ddns unit --user`.
+Then enable the system unit (or `--user` for interactive `pass`/GPG setups):
+
+```bash
+sudo systemctl enable --now awg-manager-ddns.service
+```
 
 ## Commands
 
@@ -71,8 +81,8 @@ Run `sudo awg-manager setup` to install and start `awg-manager-ddns.service`. Fo
 awg-manager [-c/--config PATH] [--dry-run] [--json] <command>
 
   init                  Create a starter config.toml
-  setup                 Configure sysctl, firewalld, IPv6 token, awg-quick, and DDNS
-  doctor                Check host, interface, firewall, and DDNS health
+  setup                 Reconcile IPv6 token, firewalld rules, and awg interface config
+  doctor                Check host, forwarding, interface, firewall, and DDNS health
   sync                  Render interface config and hot-sync or restart
   params                Print derived obfuscation parameters
   seed                  Generate a random hex seed
@@ -88,7 +98,6 @@ awg-manager [-c/--config PATH] [--dry-run] [--json] <command>
   ddns run              Run the DDNS daemon
   ddns once             Perform a single DDNS update
   ddns status           Show DDNS config and detected IP(s)
-  ddns unit             Print systemd unit (--system | --user)
 
   completion <shell>    Generate bash, zsh, or fish completions
   version               Print version info

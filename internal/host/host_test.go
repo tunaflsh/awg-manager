@@ -60,46 +60,12 @@ type mockSelector struct {
 
 func (m mockSelector) Select(string, string, bool) (netwatch.AddressSet, error) { return m.set, nil }
 
-func TestApplySysctlRespectsPackagedFileAndIdempotency(t *testing.T) {
-	tmp := t.TempDir()
-	procV4 := filepath.Join(tmp, "ip_forward")
-	if err := os.WriteFile(procV4, []byte("1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	usrLib := filepath.Join(tmp, "usr-lib-30.conf")
-	if err := os.WriteFile(usrLib, []byte("net.ipv4.ip_forward = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	paths := SysctlPaths{
-		EtcFile:    filepath.Join(tmp, "etc-30.conf"),
-		UsrLibFile: usrLib,
-		ProcV4:     procV4,
-	}
-
-	runner := &mockRunner{}
-	cfg := config.Default().Host
-	out, err := ApplySysctl(context.Background(), runner, cfg, paths, false)
-	if err != nil {
-		t.Fatalf("ApplySysctl failed: %v", err)
-	}
-	if out.Status != "ok" {
-		t.Fatalf("status = %s, want ok (packaged file satisfies)", out.Status)
-	}
-	if _, err := os.Stat(paths.EtcFile); !os.IsNotExist(err) {
-		t.Fatal("must not duplicate /usr/lib sysctl into /etc")
-	}
-	if len(runner.calls) != 0 {
-		t.Fatalf("expected 0 commands, got %v", runner.calls)
-	}
-}
-
 func TestApplyFirewallUsesConfiguredPortAndIdempotent(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.ListenPort = 51999
 	cfg.Server.Interface = "awg1"
 	cfg.Host.FirewallZone = "public"
 
-	// First run: none of the rules exist yet.
 	r1 := &mockRunner{
 		handler: func(name string, args []string) ([]byte, error) {
 			if name == "firewall-cmd" && strings.Contains(strings.Join(args, " "), "--query-") {
@@ -120,7 +86,6 @@ func TestApplyFirewallUsesConfiguredPortAndIdempotent(t *testing.T) {
 		t.Fatalf("unexpected firewalld calls:\n%s", joined)
 	}
 
-	// Second run: all queries succeed -> zero mutating calls.
 	r2 := &mockRunner{}
 	out2, err := ApplyFirewall(context.Background(), r2, &cfg, false)
 	if err != nil || out2.Status != "ok" {
@@ -133,7 +98,7 @@ func TestApplyFirewallUsesConfiguredPortAndIdempotent(t *testing.T) {
 	}
 }
 
-func TestApplyIPv6TokenAndEscapedConnectionName(t *testing.T) {
+func TestApplyAndCheckIPv6Token(t *testing.T) {
 	tokCfg := config.IPv6TokenConfig{
 		Enabled:   true,
 		Interface: "wlan0",
@@ -164,35 +129,25 @@ func TestApplyIPv6TokenAndEscapedConnectionName(t *testing.T) {
 	if !strings.Contains(joined, "Home:WiFi ipv6.addr-gen-mode eui64 ipv6.token ::1234:5678:9abc:def0") {
 		t.Fatalf("unexpected nmcli modify call:\n%s", joined)
 	}
-}
 
-func TestRenderDDNSUnitWithCredentialAndUserScope(t *testing.T) {
-	sysUnit := RenderDDNSUnit(DDNSUnitOptions{
-		BinaryPath: "/usr/bin/awg-manager",
-		ConfigPath: "/etc/awg-manager/config.toml",
-		Scope:      "system",
-		Domains:    []string{"myhost"},
-		Token:      config.TokenConfig{Credential: "duckdns-token"},
-	})
-	for _, want := range []string{
-		"ExecStart=/usr/bin/awg-manager ddns run --config /etc/awg-manager/config.toml",
-		"LoadCredentialEncrypted=duckdns-token:/etc/credstore.encrypted/duckdns-token",
-		"WantedBy=multi-user.target",
-	} {
-		if !strings.Contains(sysUnit, want) {
-			t.Fatalf("system unit missing %q:\n%s", want, sysUnit)
-		}
+	// CheckIPv6Token passes when mode and escaped token match.
+	matchedRunner := &mockRunner{
+		handler: func(name string, args []string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "NAME,DEVICE"):
+				return []byte("Home:wlan0\n"), nil
+			case strings.Contains(joined, "ipv6.addr-gen-mode"):
+				return []byte("eui64\n"), nil
+			case strings.Contains(joined, "ipv6.token"):
+				return []byte(`\:\:1234\:5678\:9abc\:def0` + "\n"), nil
+			}
+			return nil, nil
+		},
 	}
-
-	userUnit := RenderDDNSUnit(DDNSUnitOptions{
-		BinaryPath: "/usr/bin/awg-manager",
-		ConfigPath: "/home/alice/.config/awg-manager/config.toml",
-		Scope:      "user",
-		Domains:    []string{"myhost"},
-		Token:      config.TokenConfig{Command: []string{"pass", "show", "duckdns"}},
-	})
-	if strings.Contains(userUnit, "LoadCredentialEncrypted") || !strings.Contains(userUnit, "WantedBy=default.target") {
-		t.Fatalf("unexpected user unit:\n%s", userUnit)
+	chk := CheckIPv6Token(context.Background(), matchedRunner, tokCfg)
+	if chk.Status != "pass" {
+		t.Fatalf("CheckIPv6Token = %+v, want pass", chk)
 	}
 }
 
@@ -222,24 +177,18 @@ func TestSetupDryRunAndDoctor(t *testing.T) {
 	}
 	store := state.NewStore(cfg.Server.StateDir)
 
-	outcomes, err := Setup(context.Background(), runner, insp, &cfg, store, SetupOptions{
-		ConfigPath:   filepath.Join(tmp, "config.toml"),
-		BinaryPath:   "/usr/bin/awg-manager",
-		DryRun:       true,
-		SysctlPaths:  SysctlPaths{EtcFile: filepath.Join(tmp, "30.conf"), UsrLibFile: filepath.Join(tmp, "none"), ProcV4: procV4},
-		SystemdPaths: SystemdPaths{SystemEtcDir: filepath.Join(tmp, "etc-sys"), SystemUsrLibDir: filepath.Join(tmp, "usr-sys")},
-	})
+	outcomes, err := Setup(context.Background(), runner, insp, &cfg, store, SetupOptions{DryRun: true})
 	if err != nil {
 		t.Fatalf("Setup dry-run failed: %v", err)
 	}
-	if len(outcomes) < 5 {
-		t.Fatalf("expected >=5 setup outcomes, got %d", len(outcomes))
+	if len(outcomes) != 3 {
+		t.Fatalf("expected 3 setup outcomes (ipv6-token, firewall, awg-sync), got %d: %+v", len(outcomes), outcomes)
 	}
 
 	checks := Doctor(context.Background(), runner, insp, mockSelector{set: netwatch.AddressSet{IPv6: "2001:db8::1"}}, &cfg, store, DoctorOptions{
-		SysctlPaths: SysctlPaths{ProcV4: procV4},
+		ProcIPForwardV4: procV4,
 	})
-	if len(checks) < 6 {
-		t.Fatalf("expected >=6 doctor checks, got %d", len(checks))
+	if len(checks) < 7 {
+		t.Fatalf("expected >=7 doctor checks, got %d", len(checks))
 	}
 }

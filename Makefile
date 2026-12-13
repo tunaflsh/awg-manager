@@ -28,6 +28,12 @@ vet:
 install: build
 	install -Dm755 $(BINARY) $(DESTDIR)$(PREFIX)/bin/$(BINARY)
 	install -Dm644 examples/config.toml $(DESTDIR)$(PREFIX)/share/doc/$(BINARY)/config.toml.example
+	install -Dm644 sysctl.d/30-awg-manager.conf $(DESTDIR)$(PREFIX)/lib/sysctl.d/30-awg-manager.conf
+	install -Dm644 tmpfiles.d/awg-manager.conf $(DESTDIR)$(PREFIX)/lib/tmpfiles.d/awg-manager.conf
+	sed 's|/usr/bin/awg-manager|$(PREFIX)/bin/awg-manager|g' systemd/system/awg-manager-ddns.service \
+		| install -Dm644 /dev/stdin $(DESTDIR)$(PREFIX)/lib/systemd/system/awg-manager-ddns.service
+	sed 's|/usr/bin/awg-manager|$(PREFIX)/bin/awg-manager|g' systemd/user/awg-manager-ddns.service \
+		| install -Dm644 /dev/stdin $(DESTDIR)$(PREFIX)/lib/systemd/user/awg-manager-ddns.service
 
 clean:
 	rm -f $(BINARY) coverage.out

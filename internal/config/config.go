@@ -17,6 +17,7 @@ import (
 
 const (
 	DefaultSystemConfigPath = "/etc/awg-manager/config.toml"
+	DefaultCredentialName   = "awg-manager.ddns-token"
 	EnvConfigPath           = "AWG_MANAGER_CONFIG"
 )
 
@@ -92,7 +93,6 @@ type DDNSConfig struct {
 	PreferStableIPv6 *bool       `toml:"prefer_stable_ipv6"`
 	RefreshInterval  string      `toml:"refresh_interval"`
 	RetryInterval    string      `toml:"retry_interval"`
-	ServiceScope     string      `toml:"service_scope"`
 	Token            TokenConfig `toml:"token"`
 }
 
@@ -116,40 +116,18 @@ func (d DDNSConfig) RetryDuration() (time.Duration, error) {
 
 // TokenConfig specifies how the DDNS secret token is loaded.
 type TokenConfig struct {
-	Credential     string   `toml:"credential"`
-	CredentialPath string   `toml:"credential_path"`
-	Env            string   `toml:"env"`
-	File           string   `toml:"file"`
-	Command        []string `toml:"command"`
-	CommandRegex   string   `toml:"command_regex"`
+	Credential   string   `toml:"credential"`
+	Env          string   `toml:"env"`
+	File         string   `toml:"file"`
+	Command      []string `toml:"command"`
+	CommandRegex string   `toml:"command_regex"`
 }
 
-// EffectiveCredentialPath returns the encrypted credential path for LoadCredentialEncrypted.
-func (t TokenConfig) EffectiveCredentialPath() string {
-	if t.CredentialPath != "" {
-		return t.CredentialPath
-	}
-	if t.Credential == "" {
-		return ""
-	}
-	return filepath.Join("/etc/credstore.encrypted", t.Credential)
-}
-
-// HostConfig configures idempotent host networking/firewall provisioning.
+// HostConfig configures dynamic runtime host networking reconciliation.
 type HostConfig struct {
 	Firewall     string          `toml:"firewall"`
 	FirewallZone string          `toml:"firewall_zone"`
-	IPForwardV4  *bool           `toml:"ip_forward_v4"`
-	IPForwardV6  bool            `toml:"ip_forward_v6"`
 	IPv6Token    IPv6TokenConfig `toml:"ipv6_token"`
-}
-
-// ForwardV4 returns whether net.ipv4.ip_forward should be enabled (true when unset).
-func (h HostConfig) ForwardV4() bool {
-	if h.IPForwardV4 == nil {
-		return true
-	}
-	return *h.IPForwardV4
 }
 
 // IPv6TokenConfig optionally configures a static IPv6 interface ID via NetworkManager.
@@ -201,13 +179,10 @@ func Default() Config {
 			PreferStableIPv6: &t,
 			RefreshInterval:  "1h",
 			RetryInterval:    "30s",
-			ServiceScope:     "system",
 		},
 		Host: HostConfig{
 			Firewall:     "firewalld",
 			FirewallZone: "home",
-			IPForwardV4:  &t,
-			IPForwardV6:  false,
 		},
 	}
 }
@@ -311,7 +286,6 @@ func (c *Config) Validate() error {
 	} else if strings.ContainsAny(ep, " \t\r\n") {
 		addErr("server.endpoint %q must not contain whitespace", ep)
 	} else if _, err := netip.ParseAddr(ep); err != nil {
-		// Not a bare IP address; ensure user didn't accidentally embed :port.
 		if _, _, splitErr := net.SplitHostPort(ep); splitErr == nil {
 			addErr("server.endpoint %q must be a hostname or IP without port (use server.listen_port)", ep)
 		}
@@ -399,11 +373,6 @@ func (c *Config) Validate() error {
 		case "ipv6", "ipv4", "dual":
 		default:
 			addErr("ddns.ip_family %q must be one of: ipv6, ipv4, dual", c.DDNS.IPFamily)
-		}
-		switch c.DDNS.ServiceScope {
-		case "system", "user":
-		default:
-			addErr("ddns.service_scope %q must be one of: system, user", c.DDNS.ServiceScope)
 		}
 		if d, err := time.ParseDuration(c.DDNS.RefreshInterval); err != nil || d < time.Minute {
 			addErr("ddns.refresh_interval %q must be a valid duration >= 1m", c.DDNS.RefreshInterval)
@@ -514,11 +483,11 @@ func RenderTemplate(o TemplateOptions) string {
 
 	ddnsEnabled := "false"
 	ddnsDomains := `["myhost"]`
-	ddnsCredLine := `# credential = "duckdns-token"`
+	ddnsCredLine := fmt.Sprintf("# credential = %q", DefaultCredentialName)
 	if o.DDNSDomain != "" {
 		ddnsEnabled = "true"
 		ddnsDomains = fmt.Sprintf("[%q]", o.DDNSDomain)
-		ddnsCredLine = `credential = "duckdns-token"`
+		ddnsCredLine = fmt.Sprintf("credential = %q", DefaultCredentialName)
 	}
 
 	return fmt.Sprintf(`# awg-manager configuration
@@ -565,26 +534,23 @@ interface = ""              # Optional NIC filter (e.g. "eth0", "wlan0")
 prefer_stable_ipv6 = true   # Prefer non-temporary (non-privacy-extension) global IPv6
 refresh_interval = "1h"
 retry_interval = "30s"
-service_scope = "system"    # "system" (recommended with systemd-creds/file) or "user" (for pass/GPG)
 
 [ddns.token]
 # Configure exactly one source when ddns.enabled = true:
-# 1. systemd-creds (recommended for unattended servers):
-#    printf '%%s' "$TOKEN" | sudo systemd-creds encrypt --name=duckdns-token - /etc/credstore.encrypted/duckdns-token
+# 1. systemd-creds (matches LoadCredentialEncrypted=%s in awg-manager-ddns.service):
+#    printf '%%s' "$TOKEN" | sudo systemd-creds encrypt --name=%s - /etc/credstore.encrypted/%s
 %s
 # 2. Root-only token file (chmod 0600):
 # file = "/etc/awg-manager/duckdns.token"
 # 3. Environment variable:
 # env = "DUCKDNS_TOKEN"
-# 4. External command (e.g. pass with service_scope = "user"):
+# 4. External command (e.g. pass with the user unit):
 # command = ["pass", "show", "duckdns.org/example"]
 # command_regex = '(?m)^token:\s*(.+)$'
 
 [host]
 firewall = %q               # "firewalld" or "none"
 firewall_zone = %q
-ip_forward_v4 = true
-ip_forward_v6 = false
 
 [host.ipv6_token]
 enabled = false
@@ -593,7 +559,8 @@ token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
 `,
 		o.Interface, o.Subnet, o.ListenPort, o.MTU, o.Endpoint, o.StateDir, o.AWGDir,
 		o.Seed,
-		ddnsEnabled, ddnsDomains, ddnsCredLine,
+		ddnsEnabled, ddnsDomains,
+		DefaultCredentialName, DefaultCredentialName, DefaultCredentialName, ddnsCredLine,
 		o.Firewall, o.FirewallZone,
 	)
 }

@@ -18,21 +18,16 @@ type StepOutcome struct {
 	Detail string `json:"detail"`
 }
 
-// SetupOptions controls host provisioning behavior.
+// SetupOptions controls runtime host reconciliation behavior.
 type SetupOptions struct {
-	ConfigPath   string
-	BinaryPath   string
 	DryRun       bool
-	SkipSysctl   bool
 	SkipNM       bool
 	SkipFirewall bool
-	SkipSystemd  bool
-
-	SysctlPaths  SysctlPaths
-	SystemdPaths SystemdPaths
 }
 
-// Setup orchestrates idempotent host provisioning for an AmneziaWG server.
+// Setup reconciles config-driven runtime host state: optional NetworkManager IPv6 token,
+// firewalld rules for the configured port/interface, and AmneziaWG server config sync.
+// Static OS artifacts (sysctl.d, tmpfiles.d, systemd units) are managed by system packaging.
 func Setup(
 	ctx context.Context,
 	runner sysutil.Runner,
@@ -41,27 +36,9 @@ func Setup(
 	store *state.Store,
 	opts SetupOptions,
 ) ([]StepOutcome, error) {
-	if opts.SysctlPaths.EtcFile == "" {
-		opts.SysctlPaths = DefaultSysctlPaths()
-	}
-	if opts.SystemdPaths.SystemEtcDir == "" {
-		opts.SystemdPaths = DefaultSystemdPaths()
-	}
-
 	var results []StepOutcome
 
-	// 1. Sysctl IP forwarding
-	if opts.SkipSysctl {
-		results = append(results, StepOutcome{Name: "sysctl", Status: "skipped", Detail: "--skip-sysctl"})
-	} else {
-		out, err := ApplySysctl(ctx, runner, cfg.Host, opts.SysctlPaths, opts.DryRun)
-		if err != nil {
-			return results, err
-		}
-		results = append(results, out)
-	}
-
-	// 2. NetworkManager IPv6 token
+	// 1. NetworkManager IPv6 token
 	if opts.SkipNM {
 		results = append(results, StepOutcome{Name: "ipv6-token", Status: "skipped", Detail: "--skip-nm"})
 	} else {
@@ -72,7 +49,7 @@ func Setup(
 		results = append(results, out)
 	}
 
-	// 3. Firewalld
+	// 2. Firewalld
 	if opts.SkipFirewall {
 		results = append(results, StepOutcome{Name: "firewall", Status: "skipped", Detail: "--skip-firewall"})
 	} else {
@@ -83,7 +60,7 @@ func Setup(
 		results = append(results, out)
 	}
 
-	// 4. AmneziaWG keys, config render, sync, and systemd enable
+	// 3. AmneziaWG keys, config render, and live sync
 	params, err := obfuscation.Derive(cfg.Obfuscation)
 	if err != nil {
 		return results, fmt.Errorf("derive obfuscation parameters: %w", err)
@@ -96,7 +73,6 @@ func Setup(
 			return results, err
 		}
 		if st.Server.PrivateKey == "" {
-			// Populate ephemeral placeholder keys for dry-run planning without mutating state.
 			if _, err := st.EnsureServerKeys(); err != nil {
 				return results, err
 			}
@@ -131,31 +107,6 @@ func Setup(
 			Detail: fmt.Sprintf("rendered %s and applied via %s", syncRes.ConfigPath, syncRes.Action),
 		})
 	}
-
-	if opts.SkipSystemd {
-		results = append(results, StepOutcome{Name: "awg-service", Status: "skipped", Detail: "--skip-systemd"})
-		results = append(results, StepOutcome{Name: "ddns-service", Status: "skipped", Detail: "--skip-systemd"})
-		return results, nil
-	}
-
-	awgUnit := "awg-quick@" + cfg.Server.Interface
-	if err := runner.Run(ctx, "systemctl", "is-enabled", "--quiet", awgUnit); err == nil {
-		results = append(results, StepOutcome{Name: "awg-service", Status: "ok", Detail: fmt.Sprintf("%s already enabled", awgUnit)})
-	} else if opts.DryRun {
-		results = append(results, StepOutcome{Name: "awg-service", Status: "planned", Detail: fmt.Sprintf("would enable %s", awgUnit)})
-	} else {
-		if err := runner.Run(ctx, "systemctl", "enable", awgUnit); err != nil {
-			return results, fmt.Errorf("enable %s: %w", awgUnit, err)
-		}
-		results = append(results, StepOutcome{Name: "awg-service", Status: "changed", Detail: fmt.Sprintf("enabled %s", awgUnit)})
-	}
-
-	// 5. DDNS systemd service
-	ddnsOut, err := ApplyDDNSService(ctx, runner, cfg, opts.BinaryPath, opts.ConfigPath, opts.SystemdPaths, opts.DryRun)
-	if err != nil {
-		return results, err
-	}
-	results = append(results, ddnsOut)
 
 	return results, nil
 }

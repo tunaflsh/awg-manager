@@ -122,20 +122,19 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("peer rm failed: %v", err)
 	}
 
-	// 5. ddns status & unit work cleanly.
+	// 5. ddns status works cleanly.
 	out, err = runCLI(t, "ddns", "status", "--config", cfgPath)
 	if err != nil || !strings.Contains(out, "2001:db8::cafe") || !strings.Contains(out, "systemd credential") {
 		t.Fatalf("ddns status failed: out=%q err=%v", out, err)
 	}
 
-	out, err = runCLI(t, "ddns", "unit", "--system", "--config", cfgPath)
-	if err != nil || !strings.Contains(out, "LoadCredentialEncrypted=duckdns-token:/etc/credstore.encrypted/duckdns-token") {
-		t.Fatalf("ddns unit --system failed: out=%q err=%v", out, err)
-	}
-
-	// 6. sync --dry-run succeeds without root.
+	// 6. sync --dry-run and setup --dry-run succeed without root.
 	out, err = runCLI(t, "sync", "--dry-run", "--config", cfgPath)
 	if err != nil || !strings.Contains(out, "dry-run:") {
 		t.Fatalf("sync --dry-run failed: out=%q err=%v", out, err)
+	}
+	out, err = runCLI(t, "setup", "--dry-run", "--config", cfgPath)
+	if err != nil || !strings.Contains(out, "awg-sync") {
+		t.Fatalf("setup --dry-run failed: out=%q err=%v", out, err)
 	}
 }

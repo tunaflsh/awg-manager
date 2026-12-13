@@ -1,0 +1,14 @@
+[Unit]
+Description=awg-manager dynamic DNS updater
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/awg-manager ddns run
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+LoadCredentialEncrypted=awg-manager.ddns-token
+
+[Install]
+WantedBy=default.target
