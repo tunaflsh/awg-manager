@@ -60,16 +60,23 @@ type mockSelector struct {
 
 func (m mockSelector) Select(string, string, bool) (netwatch.AddressSet, error) { return m.set, nil }
 
-func TestApplyFirewallUsesConfiguredPortAndIdempotent(t *testing.T) {
+func TestApplyFirewallNamedServiceAndPortUpdate(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.ListenPort = 51999
 	cfg.Server.Interface = "awg1"
 	cfg.Host.FirewallZone = "public"
 
+	// Packaged service exists with default 51820/udp; listen_port is 51999 -> should replace stale port on service and attach service to zone.
 	r1 := &mockRunner{
 		handler: func(name string, args []string) ([]byte, error) {
-			if name == "firewall-cmd" && strings.Contains(strings.Join(args, " "), "--query-") {
-				return nil, errors.New("no")
+			joined := strings.Join(args, " ")
+			if name == "firewall-cmd" {
+				if strings.Contains(joined, "--get-ports") {
+					return []byte("51820/udp\n"), nil
+				}
+				if strings.Contains(joined, "--query-") {
+					return nil, errors.New("no")
+				}
 			}
 			return nil, nil
 		},
@@ -82,19 +89,45 @@ func TestApplyFirewallUsesConfiguredPortAndIdempotent(t *testing.T) {
 		t.Fatalf("status = %s, want changed", out.Status)
 	}
 	joined := strings.Join(r1.calls, "\n")
-	if !strings.Contains(joined, "--add-port=51999/udp") || !strings.Contains(joined, "--add-interface=awg1") || !strings.Contains(joined, "--reload") {
-		t.Fatalf("unexpected firewalld calls:\n%s", joined)
+	for _, want := range []string{
+		"--service=awg-manager --remove-port=51820/udp",
+		"--service=awg-manager --add-port=51999/udp",
+		"--zone=public --add-service=awg-manager",
+		"--zone=public --add-masquerade",
+		"--zone=public --add-interface=awg1",
+		"--reload",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("firewalld calls missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "--zone=public --add-port=") {
+		t.Fatalf("must not add raw port directly to zone:\n%s", joined)
 	}
 
-	r2 := &mockRunner{}
+	// Second run: service already has 51999/udp and all zone queries succeed -> zero mutating calls.
+	r2 := &mockRunner{
+		handler: func(name string, args []string) ([]byte, error) {
+			if name == "firewall-cmd" && strings.Contains(strings.Join(args, " "), "--get-ports") {
+				return []byte("51999/udp\n"), nil
+			}
+			return nil, nil
+		},
+	}
 	out2, err := ApplyFirewall(context.Background(), r2, &cfg, false)
 	if err != nil || out2.Status != "ok" {
 		t.Fatalf("second run = (%+v, %v), want ok", out2, err)
 	}
 	for _, c := range r2.calls {
-		if strings.Contains(c, "--add-") || strings.Contains(c, "--reload") {
+		if strings.Contains(c, "--add-") || strings.Contains(c, "--remove-") || strings.Contains(c, "--reload") {
 			t.Fatalf("unexpected mutating call on idempotent run: %s", c)
 		}
+	}
+
+	// Doctor CheckFirewall passes when service port and zone match.
+	chk := CheckFirewall(context.Background(), r2, &cfg)
+	if chk.Status != "pass" {
+		t.Fatalf("CheckFirewall = %+v, want pass", chk)
 	}
 }
 

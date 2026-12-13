@@ -22,7 +22,7 @@ func newSetupCmd(app *App) *cobra.Command {
 		Short: "Reconcile config-driven runtime host state (IPv6 token, firewalld, and AmneziaWG sync)",
 		Long: `Idempotently apply the config-dependent host settings from config.toml:
   1. Configure NetworkManager's static IPv6 interface ID token (if [host.ipv6_token] is enabled).
-  2. Open server.listen_port/udp, enable masquerade, and attach the interface in firewalld.
+  2. Enable the "awg-manager" firewalld service (synced to server.listen_port/udp), masquerade, and interface in firewall_zone.
   3. Generate server keys (if missing), render <awg_dir>/<interface>.conf, and start or hot-sync awg-quick@<interface>.
 
 Use --dry-run to preview planned changes without modifying the host.
