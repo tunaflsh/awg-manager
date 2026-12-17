@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -150,33 +151,43 @@ func Doctor(
 
 	// 7. DDNS
 	if cfg.DDNS.Enabled {
-		addrs, err := selector.Select(cfg.DDNS.IPFamily, cfg.DDNS.Interface, cfg.DDNS.PreferStable())
-		if err != nil {
-			checks = append(checks, CheckResult{Name: "ddns-ip", Status: "fail", Detail: err.Error()})
-		} else {
-			checks = append(checks, CheckResult{
-				Name:   "ddns-ip",
-				Status: "pass",
-				Detail: fmt.Sprintf("detected ipv4=%q ipv6=%q", addrs.IPv4, addrs.IPv6),
-			})
+		if len(cfg.DDNS.Domains) > 0 {
+			addrs, err := selector.Select(cfg.DDNS.IPFamily, cfg.DDNS.Interface, cfg.DDNS.PreferStable())
+			if err != nil {
+				checks = append(checks, CheckResult{Name: "ddns-ip", Status: "fail", Detail: err.Error()})
+			} else {
+				checks = append(checks, CheckResult{
+					Name:   "ddns-ip",
+					Status: "pass",
+					Detail: fmt.Sprintf("detected ipv4=%q ipv6=%q", addrs.IPv4, addrs.IPv6),
+				})
+			}
 		}
-		checks = append(checks, checkDDNSToken(cfg.DDNS.Token))
+		checks = append(checks, checkDDNSToken(runner, cfg.DDNS.Token))
 	}
 
 	return checks
 }
 
-func checkDDNSToken(t config.TokenConfig) CheckResult {
+func checkDDNSToken(runner sysutil.Runner, t config.TokenConfig) CheckResult {
 	switch {
 	case t.Credential != "":
-		sysPath := filepath.Join("/etc/credstore.encrypted", t.Credential)
-		if _, err := os.Stat(sysPath); err == nil {
-			return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", sysPath)}
+		var dirs []string
+		dirs = append(dirs, "/etc/credstore.encrypted", "/run/credstore.encrypted", "/usr/lib/credstore.encrypted")
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+			dirs = append(dirs, filepath.Join(xdg, "credstore.encrypted"))
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, ".config", "credstore.encrypted"))
 		}
-		if home, err := os.UserHomeDir(); err == nil {
-			userPath := filepath.Join(home, ".config", "credstore.encrypted", t.Credential)
-			if _, err := os.Stat(userPath); err == nil {
-				return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted user credential present at %s", userPath)}
+		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+				dirs = append(dirs, filepath.Join(u.HomeDir, ".config", "credstore.encrypted"))
+			}
+		}
+		for _, dir := range dirs {
+			p := filepath.Join(dir, t.Credential)
+			if _, err := os.Stat(p); err == nil {
+				return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", p)}
 			}
 		}
 		return CheckResult{
@@ -199,6 +210,9 @@ func checkDDNSToken(t config.TokenConfig) CheckResult {
 		}
 		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("env var $%s is set", t.Env)}
 	case len(t.Command) > 0:
+		if _, err := runner.LookPath(t.Command[0]); err != nil {
+			return CheckResult{Name: "ddns-token", Status: "fail", Detail: fmt.Sprintf("token command binary %q not found in PATH", t.Command[0])}
+		}
 		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("command backend configured (%s)", t.Command[0])}
 	default:
 		return CheckResult{Name: "ddns-token", Status: "fail", Detail: "no token source configured"}

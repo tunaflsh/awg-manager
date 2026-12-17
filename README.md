@@ -3,13 +3,13 @@
 CLI and dynamic DNS daemon for running an [AmneziaWG](https://docs.amnezia.org/documentation/amnezia-wg/) VPN host on Linux.
 
 - Manages server keys, peers, obfuscation parameters (`S1`/`S2`/`H1`–`H4`, optional `S3`/`S4`/`I1`–`I5`), and live `awg syncconf` updates.
-- Exports client configs and terminal/PNG QR codes.
-- Includes a Netlink-driven DuckDNS daemon and runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync).
+- Exports client configs and terminal/PNG QR codes (direct or via an external IPv4→IPv6 UDP relay).
+- Includes a Netlink-driven DuckDNS daemon, runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync), and direct SSH provisioning/diffing for `realm` UDP relay VPSes.
 
 ## Requirements
 
 - Linux with `amneziawg-tools` and either `amneziawg-dkms` or `amneziawg-go`
-- Optional: `firewalld`, `NetworkManager`
+- Optional: `firewalld`, `NetworkManager`, `openssh` (for `relay setup`/`diff`/`rotate`), `upcloud-cli` (`upctl`, for UpCloud `relay rotate`/`down`)
 
 ## Install
 
@@ -48,7 +48,7 @@ sudo awg-manager doctor
 
 `awg-manager` loads configuration from `--config`, `$AWG_MANAGER_CONFIG`, `/etc/awg-manager/config.toml`, or `~/.config/awg-manager/config.toml`. See [examples/config.toml](examples/config.toml) for all options.
 
-Keys and peer state are stored separately in `/var/lib/awg-manager/state.json` (`0600`).
+Keys and peer state are stored separately in `/var/lib/awg-manager/state.json` (`0600`). Non-secret relay runtime state (active relay selection and live managed cloud VM metadata) is stored in `relays.json` (default: `$XDG_STATE_HOME/awg-manager/relays.json` or `~/.local/state/awg-manager/relays.json` for non-root users, `/var/lib/awg-manager/relays.json` for root; override via `server.relay_state_file` or `$AWG_MANAGER_RELAY_STATE` when sharing state between a system `awg-manager-ddns.service` and non-root `relay` CLI invocations).
 
 ### Dynamic DNS
 
@@ -75,6 +75,53 @@ Then enable the system unit (or `--user` for interactive `pass`/GPG setups):
 sudo systemctl enable --now awg-manager-ddns.service
 ```
 
+### IPv4-to-IPv6 UDP Relay VPS & Rotation
+
+If your home host only has public IPv6 and clients connect from IPv4-only networks, declare static and/or on-demand cloud relay VPSes in `config.toml`, and optionally publish the active relay's IPv4 to a dedicated DuckDNS subdomain so clients never need to re-import configs when rotating IPs:
+
+```toml
+[ddns]
+enabled = true
+domains = ["myhost"]
+relay_domains = ["myhost-relay"]
+
+[relays.vps1]
+endpoint = "203.0.113.10"
+ports = [51820, 443]
+ssh = "root@2001:db8::1"
+
+[relays.upcloud]
+provider = "upcloud"
+zone = "se-sto1"
+ports = [51820, 443]
+ssh_public_key = "~/.ssh/id_ed25519.pub"
+ssh_identity = "~/.ssh/id_ed25519"
+```
+
+Provision, inspect, rotate, and tear down relays directly from the CLI:
+
+```bash
+# Reconcile or inspect a static relay VPS over SSH
+awg-manager relay setup vps1 --dry-run
+awg-manager relay setup vps1
+awg-manager relay diff vps1
+
+# Spin up a fresh UpCloud VM, disable its cloud firewall, provision realm/nftables,
+# verify zero drift, update myhost-relay.duckdns.org, and destroy the previous VM
+awg-manager relay rotate upcloud --zone se-sto1
+
+# Switch active relay DDNS without creating/deleting VMs
+awg-manager relay use vps1
+
+# Destroy the ephemeral UpCloud VM + disk (€0/hr idle) and fall back DDNS to vps1
+awg-manager relay down upcloud
+
+# Export a peer config or QR pointing at the rotating relay DNS name, active relay IP, or a specific relay/port
+sudo awg-manager peer qr phone --relay ddns
+sudo awg-manager peer conf phone --relay active
+sudo awg-manager peer conf phone --relay vps1 --port 443
+```
+
 ## Commands
 
 ```text
@@ -88,16 +135,23 @@ awg-manager [-c/--config PATH] [--dry-run] [--json] <command>
   seed                  Generate a random hex seed
 
   peer add <name>       Create a peer (--ip, --allowed-ips, --comment, --no-psk, --no-sync)
-  peer rm <name>        Remove a peer
-  peer enable <name>    Enable a disabled peer
-  peer disable <name>   Disable a peer without deleting its keys or IP
+  peer rm <name>        Remove a peer (--no-sync)
+  peer enable <name>    Enable a disabled peer (--no-sync)
+  peer disable <name>   Disable a peer without deleting its keys or IP (--no-sync)
   peer ls               List peers with handshake and transfer stats
-  peer conf <name>      Print or write (-o) client config
-  peer qr <name>        Print terminal QR or --png [-o FILE]
+  peer conf <name>      Print or write (-o) client config (--relay <name|active|ddns>, --endpoint, --port)
+  peer qr <name>        Print terminal QR or --png [-o FILE] (--relay <name|active|ddns>, --endpoint, --port)
 
-  ddns run              Run the DDNS daemon
-  ddns once             Perform a single DDNS update
-  ddns status           Show DDNS config and detected IP(s)
+  relay ls              List configured IPv4-to-IPv6 UDP relays and active cloud instances
+  relay setup [name]    Provision and reconcile a Debian/Ubuntu relay VPS over SSH
+  relay diff [name]     Inspect a relay VPS and diff live files/services against desired config
+  relay rotate <name>   Create/provision/verify a fresh cloud relay, publish DDNS, and destroy old VM
+  relay use <name>      Switch the active relay and publish its IPv4 to relay DDNS
+  relay down <name>     Destroy a managed cloud relay VM + disk and fall back active DDNS
+
+  ddns run              Run the DDNS daemon (syncs host IPv6/IPv4 and active relay IPv4)
+  ddns once             Perform a single DDNS update (--relay-only for relay domains only)
+  ddns status           Show DDNS config, detected IP(s), and active relay DDNS targets
 
   completion <shell>    Generate bash, zsh, or fish completions
   version               Print version info

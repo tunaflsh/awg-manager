@@ -70,8 +70,9 @@ func renderServer(cfg *config.Config, st *state.State, params obfuscation.Params
 	return b.String(), nil
 }
 
-// RenderClientConfig renders an AmneziaWG client configuration ready for mobile/desktop import.
-func RenderClientConfig(cfg *config.Config, st *state.State, peer state.Peer, params obfuscation.Params) (string, error) {
+// RenderClientConfig renders an AmneziaWG client configuration ready for mobile/desktop import,
+// using endpointOverride ("host:port") when non-empty or server.endpoint:listen_port otherwise.
+func RenderClientConfig(cfg *config.Config, st *state.State, peer state.Peer, params obfuscation.Params, endpointOverride string) (string, error) {
 	if st.Server.PublicKey == "" {
 		return "", fmt.Errorf("server public key is missing (run `awg-manager sync` first)")
 	}
@@ -86,6 +87,11 @@ func RenderClientConfig(cfg *config.Config, st *state.State, peer state.Peer, pa
 	allowedIPs := peer.AllowedIPs
 	if len(allowedIPs) == 0 {
 		allowedIPs = cfg.ClientDefaults.AllowedIPs
+	}
+
+	endpoint := strings.TrimSpace(endpointOverride)
+	if endpoint == "" {
+		endpoint = net.JoinHostPort(cfg.Server.Endpoint, strconv.Itoa(cfg.Server.ListenPort))
 	}
 
 	var b strings.Builder
@@ -104,7 +110,7 @@ func RenderClientConfig(cfg *config.Config, st *state.State, peer state.Peer, pa
 	if peer.PresharedKey != "" {
 		fmt.Fprintf(&b, "PresharedKey = %s\n", peer.PresharedKey)
 	}
-	fmt.Fprintf(&b, "Endpoint = %s\n", net.JoinHostPort(cfg.Server.Endpoint, strconv.Itoa(cfg.Server.ListenPort)))
+	fmt.Fprintf(&b, "Endpoint = %s\n", endpoint)
 	fmt.Fprintf(&b, "AllowedIPs = %s\n", strings.Join(allowedIPs, ", "))
 	if cfg.ClientDefaults.PersistentKeepalive > 0 {
 		fmt.Fprintf(&b, "PersistentKeepalive = %d\n", cfg.ClientDefaults.PersistentKeepalive)

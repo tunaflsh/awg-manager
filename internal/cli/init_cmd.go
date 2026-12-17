@@ -68,11 +68,14 @@ network, or systemd state; run "sudo awg-manager setup" after reviewing the file
 			}
 
 			if app.DryRun {
-				fmt.Fprintf(app.Stdout, "would write %s\n", target)
+				if app.JSONOutput {
+					return app.writeJSON(map[string]any{"dry_run": true, "path": target})
+				}
+				fmt.Fprintf(app.Stdout, "dry-run: would write %s\n", target)
 				return nil
 			}
 
-			if err := sysutil.EnsureDir(filepath.Dir(target), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return wrapPermHint(err)
 			}
 			if err := sysutil.WriteFileAtomic(target, []byte(rendered), 0o644); err != nil {

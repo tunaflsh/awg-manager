@@ -61,8 +61,8 @@ func TestPSKAndSeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GeneratePresharedKey failed: %v", err)
 	}
-	if err := ValidateKey(psk); err != nil {
-		t.Fatalf("ValidateKey(psk) failed: %v", err)
+	if raw, err := base64.StdEncoding.DecodeString(psk); err != nil || len(raw) != 32 {
+		t.Fatalf("unexpected PSK: len=%d err=%v", len(raw), err)
 	}
 	seed, err := GenerateSeed()
 	if err != nil {

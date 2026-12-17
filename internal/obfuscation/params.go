@@ -63,10 +63,14 @@ func Derive(cfg config.ObfuscationConfig) (Params, error) {
 
 	if cfg.S2 != nil {
 		p.S2 = *cfg.S2
+		// Handshake init is 148 bytes and response is 92 bytes (diff = 56).
+		// If S2 is fixed and S1 was derived, bump S1 to avoid colliding with S2.
+		if cfg.S1 == nil && p.S1+56 == p.S2 {
+			p.S1 = sMin + ((p.S1 - sMin + 1) % sRange)
+		}
 	} else {
 		p.S2 = sMin + int(hashUint32(cfg.Seed, "s2")%sRange)
-		// Handshake init is 148 bytes and response is 92 bytes (diff = 56).
-		// Padding must not make the two message sizes collide.
+		// Padding must not make the two handshake message sizes collide.
 		if p.S1+56 == p.S2 {
 			p.S2 = sMin + ((p.S2 - sMin + 1) % sRange)
 		}

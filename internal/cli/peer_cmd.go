@@ -3,8 +3,11 @@ package cli
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/tunaflsh/awg-manager/internal/ipalloc"
 	"github.com/tunaflsh/awg-manager/internal/obfuscation"
 	"github.com/tunaflsh/awg-manager/internal/qr"
+	"github.com/tunaflsh/awg-manager/internal/relay"
 	"github.com/tunaflsh/awg-manager/internal/state"
 	"github.com/tunaflsh/awg-manager/internal/sysutil"
 	"github.com/tunaflsh/awg-manager/internal/wgcrypto"
@@ -70,10 +74,12 @@ func newPeerAddCmd(app *App) *cobra.Command {
 				return err
 			}
 
-			for _, cidr := range allowedIPs {
-				if _, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err != nil {
+			for i, cidr := range allowedIPs {
+				trimmed := strings.TrimSpace(cidr)
+				if _, err := netip.ParsePrefix(trimmed); err != nil {
 					return fmt.Errorf("invalid --allowed-ips entry %q: %w", cidr, err)
 				}
+				allowedIPs[i] = trimmed
 			}
 
 			var parsedIP netip.Addr
@@ -216,6 +222,9 @@ func newPeerRmCmd(app *App) *cobra.Command {
 				if p == nil {
 					return fmt.Errorf("no such peer: %s", name)
 				}
+				if app.JSONOutput {
+					return app.writeJSON(map[string]any{"dry_run": true, "removed": p.Name, "ip": p.IP})
+				}
 				fmt.Fprintf(app.Stdout, "dry-run: would remove peer %s (%s)\n", p.Name, p.IP)
 				return nil
 			}
@@ -285,6 +294,9 @@ func newPeerToggleCmd(app *App, disable bool) *cobra.Command {
 				if p == nil {
 					return fmt.Errorf("no such peer: %s", name)
 				}
+				if app.JSONOutput {
+					return app.writeJSON(map[string]any{"dry_run": true, "name": name, "disabled": disable})
+				}
 				fmt.Fprintf(app.Stdout, "dry-run: would %s peer %s\n", verb, name)
 				return nil
 			}
@@ -348,7 +360,7 @@ func newPeerLsCmd(app *App) *cobra.Command {
 			}
 
 			// Single `awg show <iface> dump` query for all peers (gracefully empty if down).
-			runtimeMap, _, _ := awg.QueryRuntime(cmd.Context(), app.Runner, cfg.Server.Interface)
+			runtimeMap, _ := awg.QueryRuntime(cmd.Context(), app.Runner, cfg.Server.Interface)
 
 			rows := make([]peerListRow, 0, len(st.Peers))
 			for _, p := range st.Peers {
@@ -396,18 +408,27 @@ func newPeerLsCmd(app *App) *cobra.Command {
 }
 
 func newPeerConfCmd(app *App) *cobra.Command {
-	var outputPath string
+	var (
+		outputPath string
+		relayName  string
+		endpoint   string
+		port       int
+	)
 	cmd := &cobra.Command{
 		Use:   "conf <name>",
 		Short: "Print or write the AmneziaWG client configuration for a peer",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			conf, err := renderPeerClientConf(app, args[0])
+			conf, err := renderPeerClientConf(app, args[0], relayName, endpoint, port)
 			if err != nil {
 				return err
 			}
 			if outputPath != "" {
-				if err := sysutil.EnsureDir(filepath.Dir(outputPath), 0o755); err != nil {
+				if app.DryRun {
+					fmt.Fprintf(app.Stdout, "dry-run: would write %s (mode 0600)\n", outputPath)
+					return nil
+				}
+				if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 					return err
 				}
 				if err := sysutil.WriteFileAtomic(outputPath, []byte(conf), 0o600); err != nil {
@@ -421,6 +442,9 @@ func newPeerConfCmd(app *App) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "write client config to file (mode 0600)")
+	cmd.Flags().StringVar(&relayName, "relay", "", "use a named [relays.<name>] endpoint, \"active\" (active relay IP), or \"ddns\" (ddns.relay_domains hostname)")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "override client Endpoint (host or host:port)")
+	cmd.Flags().IntVar(&port, "port", 0, "override Endpoint UDP port (useful with --relay, e.g. --port 443)")
 	return cmd
 }
 
@@ -429,13 +453,16 @@ func newPeerQRCmd(app *App) *cobra.Command {
 		asPNG      bool
 		size       int
 		outputPath string
+		relayName  string
+		endpoint   string
+		port       int
 	)
 	cmd := &cobra.Command{
 		Use:   "qr <name>",
 		Short: "Render a peer's client configuration as a terminal or PNG QR code",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			conf, err := renderPeerClientConf(app, args[0])
+			conf, err := renderPeerClientConf(app, args[0], relayName, endpoint, port)
 			if err != nil {
 				return err
 			}
@@ -445,7 +472,11 @@ func newPeerQRCmd(app *App) *cobra.Command {
 					return err
 				}
 				if outputPath != "" {
-					if err := sysutil.EnsureDir(filepath.Dir(outputPath), 0o755); err != nil {
+					if app.DryRun {
+						fmt.Fprintf(app.Stdout, "dry-run: would write %s (mode 0600)\n", outputPath)
+						return nil
+					}
+					if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 						return err
 					}
 					if err := sysutil.WriteFileAtomic(outputPath, pngBytes, 0o600); err != nil {
@@ -463,7 +494,18 @@ func newPeerQRCmd(app *App) *cobra.Command {
 				return err
 			}
 			if outputPath != "" {
-				return sysutil.WriteFileAtomic(outputPath, []byte(termQR), 0o600)
+				if app.DryRun {
+					fmt.Fprintf(app.Stdout, "dry-run: would write %s (mode 0600)\n", outputPath)
+					return nil
+				}
+				if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+					return err
+				}
+				if err := sysutil.WriteFileAtomic(outputPath, []byte(termQR), 0o600); err != nil {
+					return err
+				}
+				fmt.Fprintf(app.Stdout, "wrote %s (mode 0600)\n", outputPath)
+				return nil
 			}
 			_, err = fmt.Fprint(app.Stdout, termQR)
 			return err
@@ -472,14 +514,24 @@ func newPeerQRCmd(app *App) *cobra.Command {
 	cmd.Flags().BoolVar(&asPNG, "png", false, "output PNG image instead of terminal ANSI UTF-8")
 	cmd.Flags().IntVar(&size, "size", 256, "PNG image dimensions in pixels (with --png)")
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "", "write QR output to file (mode 0600)")
+	cmd.Flags().StringVar(&relayName, "relay", "", "use a named [relays.<name>] endpoint, \"active\" (active relay IP), or \"ddns\" (ddns.relay_domains hostname)")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "override client Endpoint (host or host:port)")
+	cmd.Flags().IntVar(&port, "port", 0, "override Endpoint UDP port (useful with --relay, e.g. --port 443)")
 	return cmd
 }
 
-func renderPeerClientConf(app *App, name string) (string, error) {
+func renderPeerClientConf(app *App, name, relayName, endpointOverride string, portOverride int) (string, error) {
 	if err := state.ValidatePeerName(name); err != nil {
 		return "", err
 	}
+	if relayName != "" && endpointOverride != "" {
+		return "", fmt.Errorf("--relay and --endpoint cannot be used together")
+	}
 	cfg, _, err := app.loadConfig()
+	if err != nil {
+		return "", err
+	}
+	ep, err := resolveClientEndpoint(cfg, relayName, endpointOverride, portOverride)
 	if err != nil {
 		return "", err
 	}
@@ -495,7 +547,84 @@ func renderPeerClientConf(app *App, name string) (string, error) {
 	if peer == nil {
 		return "", fmt.Errorf("no such peer: %s", name)
 	}
-	return awg.RenderClientConfig(cfg, st, *peer, params)
+	return awg.RenderClientConfig(cfg, st, *peer, params, ep)
+}
+
+func resolveClientEndpoint(cfg *config.Config, relayName, endpointOverride string, portOverride int) (string, error) {
+	if portOverride < 0 || portOverride > 65535 {
+		return "", fmt.Errorf("invalid --port %d (must be 1..65535)", portOverride)
+	}
+	if relayName != "" {
+		relaySt, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
+		if err != nil {
+			return "", err
+		}
+		if relayName == "ddns" {
+			if len(cfg.DDNS.RelayDomains) == 0 {
+				return "", fmt.Errorf("--relay ddns requires ddns.relay_domains to be configured in config.toml")
+			}
+			host := strings.TrimSpace(cfg.DDNS.RelayDomains[0])
+			if cfg.DDNS.Provider == "duckdns" && !strings.Contains(host, ".") {
+				host += ".duckdns.org"
+			}
+			p := portOverride
+			if p == 0 {
+				active := relay.ActiveRelayName(cfg, relaySt)
+				if r, ok := cfg.Relays[active]; ok {
+					p = r.EffectivePorts(cfg.Server.ListenPort)[0]
+				} else {
+					p = cfg.Server.ListenPort
+				}
+			}
+			return net.JoinHostPort(host, strconv.Itoa(p)), nil
+		}
+		targetName := relayName
+		if targetName == "active" {
+			targetName = relay.ActiveRelayName(cfg, relaySt)
+			if targetName == "" {
+				return "", fmt.Errorf("--relay active: no active relay selected (run `awg-manager relay use <name>` / `relay rotate <name>`, or set ddns.relay_default)")
+			}
+		}
+		if r, ok := cfg.Relays[targetName]; ok {
+			if inst, hasInst := relaySt.Instances[targetName]; hasInst && strings.TrimSpace(inst.IPv4) != "" {
+				p := portOverride
+				if p == 0 {
+					p = r.EffectivePorts(cfg.Server.ListenPort)[0]
+				}
+				return net.JoinHostPort(strings.TrimSpace(inst.IPv4), strconv.Itoa(p)), nil
+			}
+		}
+		return cfg.ResolveRelayEndpoint(targetName, portOverride)
+	}
+	ep := strings.TrimSpace(endpointOverride)
+	if ep != "" {
+		if strings.ContainsAny(ep, " \t\r\n") {
+			return "", fmt.Errorf("invalid --endpoint %q: must not contain whitespace", ep)
+		}
+		if host, portStr, err := net.SplitHostPort(ep); err == nil {
+			if portOverride != 0 {
+				return net.JoinHostPort(host, strconv.Itoa(portOverride)), nil
+			}
+			p, convErr := strconv.Atoi(portStr)
+			if convErr != nil || p < 1 || p > 65535 {
+				return "", fmt.Errorf("invalid port in --endpoint %q", ep)
+			}
+			return net.JoinHostPort(host, portStr), nil
+		}
+		host := ep
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+		}
+		p := portOverride
+		if p == 0 {
+			p = cfg.Server.ListenPort
+		}
+		return net.JoinHostPort(host, strconv.Itoa(p)), nil
+	}
+	if portOverride != 0 {
+		return net.JoinHostPort(cfg.Server.Endpoint, strconv.Itoa(portOverride)), nil
+	}
+	return "", nil
 }
 
 func syncFromStore(ctx context.Context, app *App, cfg *config.Config, store *state.Store) error {

@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,28 +22,34 @@ const (
 	DefaultSystemConfigPath = "/etc/awg-manager/config.toml"
 	DefaultCredentialName   = "awg-manager.ddns-token"
 	EnvConfigPath           = "AWG_MANAGER_CONFIG"
+	EnvRelayStatePath       = "AWG_MANAGER_RELAY_STATE"
 )
 
-var ifaceNameRe = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]{1,15}$`)
+var (
+	ifaceNameRe = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]{1,15}$`)
+	relayNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+)
 
 // Config represents the declarative awg-manager TOML configuration.
 type Config struct {
-	Server         ServerConfig         `toml:"server"`
-	ClientDefaults ClientDefaultsConfig `toml:"client_defaults"`
-	Obfuscation    ObfuscationConfig    `toml:"obfuscation"`
-	DDNS           DDNSConfig           `toml:"ddns"`
-	Host           HostConfig           `toml:"host"`
+	Server         ServerConfig           `toml:"server"`
+	ClientDefaults ClientDefaultsConfig   `toml:"client_defaults"`
+	Obfuscation    ObfuscationConfig      `toml:"obfuscation"`
+	DDNS           DDNSConfig             `toml:"ddns"`
+	Host           HostConfig             `toml:"host"`
+	Relays         map[string]RelayConfig `toml:"relays"`
 }
 
 // ServerConfig configures the AmneziaWG host interface and directories.
 type ServerConfig struct {
-	Interface  string `toml:"interface"`
-	Subnet     string `toml:"subnet"`
-	ListenPort int    `toml:"listen_port"`
-	MTU        int    `toml:"mtu"`
-	Endpoint   string `toml:"endpoint"`
-	StateDir   string `toml:"state_dir"`
-	AWGDir     string `toml:"awg_dir"`
+	Interface      string `toml:"interface"`
+	Subnet         string `toml:"subnet"`
+	ListenPort     int    `toml:"listen_port"`
+	MTU            int    `toml:"mtu"`
+	Endpoint       string `toml:"endpoint"`
+	StateDir       string `toml:"state_dir"`
+	AWGDir         string `toml:"awg_dir"`
+	RelayStateFile string `toml:"relay_state_file"`
 }
 
 // ClientDefaultsConfig configures defaults embedded into generated client configs.
@@ -88,6 +97,8 @@ type DDNSConfig struct {
 	Enabled          bool        `toml:"enabled"`
 	Provider         string      `toml:"provider"`
 	Domains          []string    `toml:"domains"`
+	RelayDomains     []string    `toml:"relay_domains"`
+	RelayDefault     string      `toml:"relay_default"`
 	IPFamily         string      `toml:"ip_family"`
 	Interface        string      `toml:"interface"`
 	PreferStableIPv6 *bool       `toml:"prefer_stable_ipv6"`
@@ -147,6 +158,182 @@ func (t IPv6TokenConfig) NormalizedToken() string {
 		tok = "::" + strings.TrimLeft(tok, ":")
 	}
 	return tok
+}
+
+// RelayConfig defines an external IPv4-to-IPv6 UDP relay VPS forwarding traffic
+// to [server].endpoint:[server].listen_port.
+type RelayConfig struct {
+	Endpoint                string   `toml:"endpoint"`
+	Ports                   []int    `toml:"ports"`
+	SSH                     string   `toml:"ssh"`
+	SSHPort                 int      `toml:"ssh_port"`
+	SSHIdentity             string   `toml:"ssh_identity"`
+	UDPTimeout              int      `toml:"udp_timeout"`
+	DDNSDomains             []string `toml:"ddns_domains"`
+	Provider                string   `toml:"provider"`
+	Zone                    string   `toml:"zone"`
+	Plan                    string   `toml:"plan"`
+	OS                      string   `toml:"os"`
+	SSHPublicKey            string   `toml:"ssh_public_key"`
+	DisableProviderFirewall *bool    `toml:"disable_provider_firewall"`
+}
+
+// ExpandHome expands a leading "~/" to the current user's home directory.
+func ExpandHome(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || (p != "~" && !strings.HasPrefix(p, "~/")) {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	return filepath.Join(home, p[2:])
+}
+
+// EffectivePorts returns the relay's configured listen ports, falling back to [defaultPort].
+func (r RelayConfig) EffectivePorts(defaultPort int) []int {
+	if len(r.Ports) > 0 {
+		out := make([]int, len(r.Ports))
+		copy(out, r.Ports)
+		return out
+	}
+	return []int{defaultPort}
+}
+
+// EffectiveSSHPort returns SSHPort or the default 22 when unset.
+func (r RelayConfig) EffectiveSSHPort() int {
+	if r.SSHPort > 0 {
+		return r.SSHPort
+	}
+	return 22
+}
+
+// EffectiveUDPTimeout returns UDPTimeout or the default 180 seconds when unset.
+func (r RelayConfig) EffectiveUDPTimeout() int {
+	if r.UDPTimeout > 0 {
+		return r.UDPTimeout
+	}
+	return 180
+}
+
+// EffectiveSSHIdentity returns SSHIdentity with leading "~/" expanded.
+func (r RelayConfig) EffectiveSSHIdentity() string {
+	return ExpandHome(r.SSHIdentity)
+}
+
+// EffectiveSSHPublicKey returns SSHPublicKey with "~/" expanded, falling back to
+// SSHIdentity + ".pub" if SSHPublicKey is empty and SSHIdentity is set.
+func (r RelayConfig) EffectiveSSHPublicKey() string {
+	if pk := ExpandHome(r.SSHPublicKey); pk != "" {
+		return pk
+	}
+	if id := r.EffectiveSSHIdentity(); id != "" {
+		return id + ".pub"
+	}
+	return ""
+}
+
+// EffectivePlan returns the configured cloud plan or the provider default.
+func (r RelayConfig) EffectivePlan() string {
+	if p := strings.TrimSpace(r.Plan); p != "" {
+		return p
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Provider), "upcloud") {
+		return "STARTER-1xCPU-1GB"
+	}
+	return ""
+}
+
+// EffectiveOS returns the configured cloud OS template or the provider default.
+func (r RelayConfig) EffectiveOS() string {
+	if o := strings.TrimSpace(r.OS); o != "" {
+		return o
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Provider), "upcloud") {
+		return "Debian GNU/Linux 12 (Bookworm)"
+	}
+	return ""
+}
+
+// ShouldDisableProviderFirewall reports whether the provider's outer cloud firewall
+// should be disabled after VM creation (default true, since relay setup manages nftables).
+func (r RelayConfig) ShouldDisableProviderFirewall() bool {
+	if r.DisableProviderFirewall == nil {
+		return true
+	}
+	return *r.DisableProviderFirewall
+}
+
+// ResolveRelayStatePath returns the path to the non-secret relay runtime state JSON file.
+// Precedence: $AWG_MANAGER_RELAY_STATE > server.relay_state_file >
+// (non-root) $XDG_STATE_HOME/awg-manager/relays.json >
+// (root via sudo when invoking user has a relay state file) /home/<SUDO_USER>/.local/state/awg-manager/relays.json >
+// <server.state_dir>/relays.json.
+func (c *Config) ResolveRelayStatePath() string {
+	if env := strings.TrimSpace(os.Getenv(EnvRelayStatePath)); env != "" {
+		return ExpandHome(env)
+	}
+	if explicit := ExpandHome(c.Server.RelayStateFile); explicit != "" {
+		return explicit
+	}
+	if os.Geteuid() != 0 {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+			return filepath.Join(xdg, "awg-manager", "relays.json")
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".local", "state", "awg-manager", "relays.json")
+		}
+	} else if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+			candidate := filepath.Join(u.HomeDir, ".local", "state", "awg-manager", "relays.json")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate
+			}
+		}
+	}
+	return filepath.Join(c.Server.StateDir, "relays.json")
+}
+
+// RelayNames returns all configured relay names in sorted order.
+func (c *Config) RelayNames() []string {
+	if len(c.Relays) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(c.Relays))
+	for name := range c.Relays {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ResolveRelayEndpoint resolves a named relay to a host:port client endpoint string.
+// When portOverride is 0, the relay's first configured port (or server.listen_port) is used.
+func (c *Config) ResolveRelayEndpoint(name string, portOverride int) (string, error) {
+	r, ok := c.Relays[name]
+	if !ok {
+		avail := c.RelayNames()
+		if len(avail) == 0 {
+			return "", fmt.Errorf("unknown relay %q (no [relays.<name>] entries configured in config.toml)", name)
+		}
+		return "", fmt.Errorf("unknown relay %q (configured relays: %s)", name, strings.Join(avail, ", "))
+	}
+	ep := strings.TrimSpace(r.Endpoint)
+	if ep == "" {
+		return "", fmt.Errorf("relay %q has no static endpoint configured (spin it up with `awg-manager relay rotate %s` first)", name, name)
+	}
+	port := portOverride
+	if port == 0 {
+		port = r.EffectivePorts(c.Server.ListenPort)[0]
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("relay port %d must be between 1 and 65535", port)
+	}
+	return net.JoinHostPort(ep, strconv.Itoa(port)), nil
 }
 
 // Default returns a Config populated with sensible defaults (excluding deployment-specific endpoint/seed).
@@ -355,14 +542,50 @@ func (c *Config) Validate() error {
 	validateH("h2", c.Obfuscation.H2)
 	validateH("h3", c.Obfuscation.H3)
 	validateH("h4", c.Obfuscation.H4)
+	seenH := make(map[int]string, 4)
+	for _, entry := range []struct {
+		name string
+		val  *int
+	}{
+		{"h1", c.Obfuscation.H1},
+		{"h2", c.Obfuscation.H2},
+		{"h3", c.Obfuscation.H3},
+		{"h4", c.Obfuscation.H4},
+	} {
+		if entry.val == nil {
+			continue
+		}
+		if prev, dup := seenH[*entry.val]; dup {
+			addErr("obfuscation.%s (%d) duplicates obfuscation.%s", entry.name, *entry.val, prev)
+		} else {
+			seenH[*entry.val] = entry.name
+		}
+	}
 
 	// [ddns]
+	hasPerRelayDDNS := false
+	for _, r := range c.Relays {
+		if len(r.DDNSDomains) > 0 {
+			hasPerRelayDDNS = true
+			break
+		}
+	}
+	for _, dom := range c.DDNS.RelayDomains {
+		if strings.TrimSpace(dom) == "" || strings.ContainsAny(dom, " \t,") {
+			addErr("ddns.relay_domains contains invalid entry %q", dom)
+		}
+	}
+	if rd := strings.TrimSpace(c.DDNS.RelayDefault); rd != "" {
+		if _, ok := c.Relays[rd]; !ok {
+			addErr("ddns.relay_default %q does not match any [relays.<name>] entry", rd)
+		}
+	}
 	if c.DDNS.Enabled {
 		if c.DDNS.Provider != "duckdns" {
 			addErr("ddns.provider %q is unsupported (supported: duckdns)", c.DDNS.Provider)
 		}
-		if len(c.DDNS.Domains) == 0 {
-			addErr("ddns.domains must contain at least one domain when ddns.enabled = true")
+		if len(c.DDNS.Domains) == 0 && len(c.DDNS.RelayDomains) == 0 && !hasPerRelayDDNS {
+			addErr("at least one domain must be configured in ddns.domains, ddns.relay_domains, or relays.<name>.ddns_domains when ddns.enabled = true")
 		}
 		for _, dom := range c.DDNS.Domains {
 			if strings.TrimSpace(dom) == "" || strings.ContainsAny(dom, " \t,") {
@@ -429,6 +652,62 @@ func (c *Config) Validate() error {
 			addErr("host.ipv6_token.token is required when host.ipv6_token.enabled = true")
 		} else if addr, err := netip.ParseAddr(tok); err != nil || !addr.Is6() {
 			addErr("host.ipv6_token.token %q is not a valid IPv6 interface ID (e.g. \"::1234:5678:9abc:def0\")", c.Host.IPv6Token.Token)
+		}
+	}
+
+	// [relays.*]
+	for _, name := range c.RelayNames() {
+		r := c.Relays[name]
+		if !relayNameRe.MatchString(name) {
+			addErr("relays.%s name must match [a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
+		}
+		if name == "active" || name == "ddns" {
+			addErr("relays.%s uses reserved name %q", name, name)
+		}
+		prov := strings.TrimSpace(r.Provider)
+		switch prov {
+		case "", "upcloud":
+		default:
+			addErr("relays.%s.provider %q is unsupported (supported: upcloud)", name, prov)
+		}
+		rep := strings.TrimSpace(r.Endpoint)
+		if rep == "" && prov == "" {
+			addErr("relays.%s.endpoint is required", name)
+		} else if rep != "" {
+			if strings.ContainsAny(rep, " \t\r\n") {
+				addErr("relays.%s.endpoint %q must not contain whitespace", name, rep)
+			} else if _, err := netip.ParseAddr(rep); err != nil {
+				if _, _, splitErr := net.SplitHostPort(rep); splitErr == nil {
+					addErr("relays.%s.endpoint %q must be a hostname or IP without port (use relays.%s.ports)", name, rep, name)
+				}
+			}
+		}
+		seenPorts := make(map[int]struct{}, len(r.Ports))
+		for _, p := range r.Ports {
+			if p < 1 || p > 65535 {
+				addErr("relays.%s.ports contains invalid port %d (must be 1..65535)", name, p)
+			}
+			if _, dup := seenPorts[p]; dup {
+				addErr("relays.%s.ports contains duplicate port %d", name, p)
+			}
+			seenPorts[p] = struct{}{}
+		}
+		for _, dom := range r.DDNSDomains {
+			if strings.TrimSpace(dom) == "" || strings.ContainsAny(dom, " \t,") {
+				addErr("relays.%s.ddns_domains contains invalid entry %q", name, dom)
+			}
+		}
+		if r.SSH != "" && strings.ContainsAny(r.SSH, " \t\r\n") {
+			addErr("relays.%s.ssh %q must not contain whitespace", name, r.SSH)
+		}
+		if r.SSHPort < 0 || r.SSHPort > 65535 {
+			addErr("relays.%s.ssh_port %d must be between 1 and 65535", name, r.SSHPort)
+		}
+		if r.UDPTimeout != 0 && (r.UDPTimeout < 10 || r.UDPTimeout > 86400) {
+			addErr("relays.%s.udp_timeout %d must be between 10 and 86400 seconds", name, r.UDPTimeout)
+		}
+		if r.Zone != "" && strings.ContainsAny(r.Zone, " \t\r\n") {
+			addErr("relays.%s.zone %q must not contain whitespace", name, r.Zone)
 		}
 	}
 
@@ -501,6 +780,7 @@ mtu = %d
 endpoint = %q
 state_dir = %q
 awg_dir = %q
+# relay_state_file = ""     # Optional shared path for relays.json (useful when system ddns unit and non-root CLI share relay state)
 
 [client_defaults]
 dns = ["9.9.9.9"]
@@ -529,6 +809,8 @@ jmax = 96
 enabled = %s
 provider = "duckdns"
 domains = %s
+# relay_domains = ["myhost-relay"]  # Optional DuckDNS subdomain(s) updated with active relay IPv4 (A record only)
+# relay_default = "vps1"            # Optional default relay (auto-defaults when only one static relay exists)
 ip_family = "ipv6"          # "ipv6", "ipv4", or "dual"
 interface = ""              # Optional NIC filter (e.g. "eth0", "wlan0")
 prefer_stable_ipv6 = true   # Prefer non-temporary (non-privacy-extension) global IPv6
@@ -556,6 +838,27 @@ firewall_zone = %q
 enabled = false
 interface = ""              # e.g. "eth0" or "wlan0"
 token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
+
+# Optional external IPv4-to-IPv6 UDP relay VPS(es) for IPv4-only client networks:
+# [relays.vps1]
+# endpoint = "203.0.113.10"          # Public IPv4 (or hostname) clients connect to
+# ports = [51820, 443]               # Outer UDP port(s) forwarded to [server].endpoint:listen_port (omit to reuse listen_port)
+# ssh = "root@2001:db8::1"           # Optional SSH target for awg-manager relay setup/diff vps1
+# ssh_port = 22
+# ssh_identity = ""                  # Optional SSH private key path (-i)
+# udp_timeout = 180
+# ddns_domains = []                  # Optional per-relay DuckDNS subdomain(s) (A record only)
+#
+# Optional on-demand hourly cloud backup relay (rotated via awg-manager relay rotate upcloud):
+# [relays.upcloud]
+# provider = "upcloud"               # Uses upctl CLI to create/modify/delete ephemeral VMs
+# zone = "se-sto1"                   # Default zone (overridable via --zone)
+# plan = "STARTER-1xCPU-1GB"
+# os = "Debian GNU/Linux 12 (Bookworm)"
+# ports = [51820, 443]
+# ssh_public_key = "~/.ssh/id_ed25519.pub"
+# ssh_identity = "~/.ssh/id_ed25519"
+# disable_provider_firewall = true   # Disable UpCloud outer firewall (VM manages its own nftables)
 `,
 		o.Interface, o.Subnet, o.ListenPort, o.MTU, o.Endpoint, o.StateDir, o.AWGDir,
 		o.Seed,

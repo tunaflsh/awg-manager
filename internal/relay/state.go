@@ -1,0 +1,295 @@
+package relay
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/tunaflsh/awg-manager/internal/config"
+	"github.com/tunaflsh/awg-manager/internal/sysutil"
+)
+
+const CurrentStateVersion = 1
+
+// RuntimeState holds non-secret runtime relay metadata (active relay selection and
+// live cloud-provisioned relay instances). Stored separately from state.json so
+// non-root CLI commands and user systemd DDNS daemons can share it without root.
+type RuntimeState struct {
+	Version     int                        `json:"version"`
+	ActiveRelay string                     `json:"active_relay,omitempty"`
+	Instances   map[string]ManagedInstance `json:"instances,omitempty"`
+}
+
+// ManagedInstance tracks a live cloud-provisioned relay VPS managed by awg-manager.
+type ManagedInstance struct {
+	Name      string    `json:"name"`
+	Provider  string    `json:"provider"`
+	ServerID  string    `json:"server_id"`
+	Hostname  string    `json:"hostname,omitempty"`
+	Zone      string    `json:"zone,omitempty"`
+	Plan      string    `json:"plan,omitempty"`
+	OS        string    `json:"os,omitempty"`
+	IPv4      string    `json:"ipv4"`
+	IPv6      string    `json:"ipv6,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PreferredSSHTarget returns the preferred root@<host> SSH target for this instance
+// (IPv6 first when available, falling back to IPv4).
+func (m ManagedInstance) PreferredSSHTarget() string {
+	if v6 := strings.TrimSpace(m.IPv6); v6 != "" {
+		return "root@" + v6
+	}
+	if v4 := strings.TrimSpace(m.IPv4); v4 != "" {
+		return "root@" + v4
+	}
+	return ""
+}
+
+// StateStore manages atomic, flock-serialized persistence of RuntimeState.
+type StateStore struct {
+	path string
+}
+
+// NewStateStore creates a StateStore backed by the given file path.
+func NewStateStore(path string) *StateStore {
+	return &StateStore{path: path}
+}
+
+// Path returns the path to the relay runtime state JSON file.
+func (s *StateStore) Path() string {
+	return s.path
+}
+
+// Load reads the relay runtime state under a shared lock when available.
+// If the file does not exist yet, an empty RuntimeState is returned.
+func (s *StateStore) Load() (*RuntimeState, error) {
+	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
+		return &RuntimeState{
+			Version:   CurrentStateVersion,
+			Instances: make(map[string]ManagedInstance),
+		}, nil
+	}
+	lockFile, err := os.OpenFile(s.lockPath(), os.O_RDONLY, 0)
+	if err == nil {
+		defer lockFile.Close()
+		if lockErr := unix.Flock(int(lockFile.Fd()), unix.LOCK_SH); lockErr == nil {
+			defer func() { _ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN) }()
+		}
+	}
+	return s.readUnlocked()
+}
+
+// Update acquires an exclusive flock, loads RuntimeState, invokes fn, and writes atomically.
+func (s *StateStore) Update(fn func(*RuntimeState) error) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+		return fmt.Errorf("create relay state dir: %w", err)
+	}
+	lockFile, err := os.OpenFile(s.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open relay state lock %s: %w", s.lockPath(), err)
+	}
+	defer lockFile.Close()
+
+	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX); err != nil {
+		return fmt.Errorf("lock relay state %s: %w", s.lockPath(), err)
+	}
+	defer func() { _ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN) }()
+
+	st, err := s.readUnlocked()
+	if err != nil {
+		return err
+	}
+	if err := fn(st); err != nil {
+		return err
+	}
+
+	st.Version = CurrentStateVersion
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal relay state: %w", err)
+	}
+	raw = append(raw, '\n')
+	return sysutil.WriteFileAtomic(s.path, raw, 0o644)
+}
+
+func (s *StateStore) lockPath() string {
+	return s.path + ".lock"
+}
+
+func (s *StateStore) readUnlocked() (*RuntimeState, error) {
+	raw, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &RuntimeState{
+			Version:   CurrentStateVersion,
+			Instances: make(map[string]ManagedInstance),
+		}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read relay state %s: %w", s.path, err)
+	}
+	var st RuntimeState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("parse relay state %s: %w", s.path, err)
+	}
+	if st.Version == 0 {
+		st.Version = CurrentStateVersion
+	}
+	if st.Version > CurrentStateVersion {
+		return nil, fmt.Errorf("unsupported relay state version %d (max supported: %d)", st.Version, CurrentStateVersion)
+	}
+	if st.Instances == nil {
+		st.Instances = make(map[string]ManagedInstance)
+	}
+	return &st, nil
+}
+
+// DefaultRelayName returns ddns.relay_default if configured; otherwise, when exactly
+// one static relay (provider == "") is defined in [relays.*], it auto-defaults to that relay.
+func DefaultRelayName(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if rd := strings.TrimSpace(cfg.DDNS.RelayDefault); rd != "" {
+		return rd
+	}
+	var staticNames []string
+	for _, name := range cfg.RelayNames() {
+		r := cfg.Relays[name]
+		if strings.TrimSpace(r.Provider) == "" && strings.TrimSpace(r.Endpoint) != "" {
+			staticNames = append(staticNames, name)
+		}
+	}
+	if len(staticNames) == 1 {
+		return staticNames[0]
+	}
+	return ""
+}
+
+// ActiveRelayName returns the effective active relay name: runtime state first,
+// falling back to DefaultRelayName (ddns.relay_default or sole static relay).
+func ActiveRelayName(cfg *config.Config, st *RuntimeState) string {
+	if st != nil && strings.TrimSpace(st.ActiveRelay) != "" {
+		return strings.TrimSpace(st.ActiveRelay)
+	}
+	return DefaultRelayName(cfg)
+}
+
+// EffectiveEndpoint returns the live endpoint host for relay name: the running
+// ManagedInstance IPv4 if present in runtime state, otherwise the static config endpoint.
+func EffectiveEndpoint(cfg *config.Config, st *RuntimeState, name string) string {
+	if st != nil {
+		if inst, ok := st.Instances[name]; ok && strings.TrimSpace(inst.IPv4) != "" {
+			return strings.TrimSpace(inst.IPv4)
+		}
+	}
+	if cfg != nil {
+		if r, ok := cfg.Relays[name]; ok {
+			return strings.TrimSpace(r.Endpoint)
+		}
+	}
+	return ""
+}
+
+// EffectiveIPv4 returns the relay's IPv4 address if it resolves to a literal IPv4
+// (either from a live ManagedInstance or a literal IPv4 static endpoint).
+func EffectiveIPv4(cfg *config.Config, st *RuntimeState, name string) (string, bool) {
+	ep := EffectiveEndpoint(cfg, st, name)
+	if ep == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(ep)
+	if err != nil || !addr.Is4() {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// EffectiveSSHTarget returns the SSH target for relay name: live ManagedInstance
+// preferred SSH target (IPv6 first, then IPv4) if running, else config ssh, else root@<endpoint>.
+func EffectiveSSHTarget(cfg *config.Config, st *RuntimeState, name string) string {
+	if st != nil {
+		if inst, ok := st.Instances[name]; ok {
+			if target := inst.PreferredSSHTarget(); target != "" {
+				return target
+			}
+		}
+	}
+	if cfg != nil {
+		if r, ok := cfg.Relays[name]; ok {
+			if s := strings.TrimSpace(r.SSH); s != "" {
+				return s
+			}
+			if ep := strings.TrimSpace(r.Endpoint); ep != "" {
+				return "root@" + ep
+			}
+		}
+	}
+	return ""
+}
+
+// DDNSTarget describes one relay DNS mapping to publish via DDNS (A record only).
+type DDNSTarget struct {
+	RelayName string   `json:"relay_name"`
+	Domains   []string `json:"domains"`
+	IPv4      string   `json:"ipv4"`
+}
+
+// ResolveDDNSTargets computes all relay DDNS targets to publish from config + runtime state:
+//  1. [ddns].relay_domains -> IPv4 of the currently active relay (state.ActiveRelay, ddns.relay_default,
+//     or the sole configured static relay). Silently skipped when no active relay or running IPv4 exists.
+//  2. Per-relay [relays.<name>].ddns_domains -> IPv4 of that relay (if literal IPv4 is available).
+func ResolveDDNSTargets(cfg *config.Config, st *RuntimeState) ([]DDNSTarget, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	var targets []DDNSTarget
+
+	if len(cfg.DDNS.RelayDomains) > 0 {
+		active := ActiveRelayName(cfg, st)
+		if active != "" {
+			if ip4, ok := EffectiveIPv4(cfg, st, active); ok {
+				doms := make([]string, len(cfg.DDNS.RelayDomains))
+				copy(doms, cfg.DDNS.RelayDomains)
+				targets = append(targets, DDNSTarget{
+					RelayName: active,
+					Domains:   doms,
+					IPv4:      ip4,
+				})
+			} else if r, exists := cfg.Relays[active]; exists && strings.TrimSpace(r.Provider) == "" {
+				return nil, fmt.Errorf("active static relay %q endpoint %q is not an IPv4 address for ddns.relay_domains", active, r.Endpoint)
+			}
+		}
+	}
+
+	for _, name := range cfg.RelayNames() {
+		r := cfg.Relays[name]
+		if len(r.DDNSDomains) == 0 {
+			continue
+		}
+		ip4, ok := EffectiveIPv4(cfg, st, name)
+		if !ok {
+			if strings.TrimSpace(r.Provider) == "" {
+				return nil, fmt.Errorf("static relay %q endpoint %q is not an IPv4 address for relays.%s.ddns_domains", name, r.Endpoint, name)
+			}
+			// A dynamic cloud relay that isn't currently running has no IPv4 to publish; skip cleanly.
+			continue
+		}
+		doms := make([]string, len(r.DDNSDomains))
+		copy(doms, r.DDNSDomains)
+		targets = append(targets, DDNSTarget{
+			RelayName: name,
+			Domains:   doms,
+			IPv4:      ip4,
+		})
+	}
+
+	return targets, nil
+}

@@ -105,7 +105,7 @@ func TestRenderServerStrippedAndClient(t *testing.T) {
 		t.Fatalf("stripped config missing core fields:\n%s", stripped)
 	}
 
-	client, err := RenderClientConfig(cfg, st, st.Peers[0], params)
+	client, err := RenderClientConfig(cfg, st, st.Peers[0], params, "")
 	if err != nil {
 		t.Fatalf("RenderClientConfig failed: %v", err)
 	}

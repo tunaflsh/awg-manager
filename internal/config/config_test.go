@@ -168,3 +168,122 @@ func TestResolvePathPrecedence(t *testing.T) {
 		t.Fatalf("env ResolvePath = (%q, %v)", got, err)
 	}
 }
+
+func TestParseRelaysAndValidation(t *testing.T) {
+	raw := `
+[server]
+endpoint = "vpn.example.org"
+listen_port = 51820
+
+[obfuscation]
+seed = "abcdef"
+
+[relays.vps1]
+endpoint = "203.0.113.10"
+ports = [51820, 443]
+ssh = "root@2001:db8::10"
+ssh_port = 22
+udp_timeout = 180
+
+[relays.backup]
+endpoint = "relay2.example.org"
+`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	names := cfg.RelayNames()
+	if len(names) != 2 || names[0] != "backup" || names[1] != "vps1" {
+		t.Fatalf("unexpected relay names: %v", names)
+	}
+	ep, err := cfg.ResolveRelayEndpoint("vps1", 0)
+	if err != nil || ep != "203.0.113.10:51820" {
+		t.Fatalf("ResolveRelayEndpoint default = (%q, %v)", ep, err)
+	}
+	ep, err = cfg.ResolveRelayEndpoint("vps1", 443)
+	if err != nil || ep != "203.0.113.10:443" {
+		t.Fatalf("ResolveRelayEndpoint override = (%q, %v)", ep, err)
+	}
+	ep, err = cfg.ResolveRelayEndpoint("backup", 0)
+	if err != nil || ep != "relay2.example.org:51820" {
+		t.Fatalf("ResolveRelayEndpoint fallback port = (%q, %v)", ep, err)
+	}
+	if _, err := cfg.ResolveRelayEndpoint("nope", 0); err == nil {
+		t.Fatalf("expected error for unknown relay")
+	}
+
+	badCases := []struct {
+		name    string
+		snippet string
+		want    string
+	}{
+		{"missing endpoint", "[relays.r1]\nports = [443]\n", "endpoint is required"},
+		{"endpoint with port", "[relays.r1]\nendpoint = \"203.0.113.4:443\"\n", "without port"},
+		{"duplicate port", "[relays.r1]\nendpoint = \"203.0.113.4\"\nports = [443, 443]\n", "duplicate port"},
+		{"bad udp timeout", "[relays.r1]\nendpoint = \"203.0.113.4\"\nudp_timeout = 5\n", "between 10 and 86400"},
+		{"unsupported provider", "[relays.r1]\nprovider = \"bogus\"\n", "unsupported"},
+		{"reserved relay name active", "[relays.active]\nendpoint = \"203.0.113.4\"\n", "reserved name"},
+		{"reserved relay name ddns", "[relays.ddns]\nendpoint = \"203.0.113.4\"\n", "reserved name"},
+		{"unknown relay_default", "[ddns]\nrelay_default = \"missing\"\n", "does not match"},
+		{"duplicate h overrides", "h1 = 100\nh2 = 100\n", "duplicates"},
+	}
+	base := "[server]\nendpoint = \"vpn.example.org\"\n[obfuscation]\nseed = \"deadbeef\"\n"
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(base + tc.snippet)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCloudRelayAndRelayDDNS(t *testing.T) {
+	raw := `
+[server]
+endpoint = "myhost.duckdns.org"
+listen_port = 51820
+
+[obfuscation]
+seed = "abcdef"
+
+[ddns]
+enabled = true
+domains = ["myhost"]
+relay_domains = ["myhost-relay"]
+relay_default = "vps1"
+[ddns.token]
+env = "DUCKDNS_TOKEN"
+
+[relays.vps1]
+endpoint = "203.0.113.10"
+ports = [51820, 443]
+ssh = "root@2001:db8::10"
+
+[relays.upcloud]
+provider = "upcloud"
+zone = "se-sto1"
+ports = [51820, 443]
+ssh_identity = "/home/user/.ssh/id_ed25519"
+`
+	cfg, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	uc := cfg.Relays["upcloud"]
+	if uc.EffectivePlan() != "STARTER-1xCPU-1GB" {
+		t.Fatalf("EffectivePlan = %q", uc.EffectivePlan())
+	}
+	if uc.EffectiveOS() != "Debian GNU/Linux 12 (Bookworm)" {
+		t.Fatalf("EffectiveOS = %q", uc.EffectiveOS())
+	}
+	if !uc.ShouldDisableProviderFirewall() {
+		t.Fatalf("expected ShouldDisableProviderFirewall default true")
+	}
+	if uc.EffectiveSSHPublicKey() != "/home/user/.ssh/id_ed25519.pub" {
+		t.Fatalf("EffectiveSSHPublicKey = %q", uc.EffectiveSSHPublicKey())
+	}
+	t.Setenv(EnvRelayStatePath, "/tmp/custom-relays.json")
+	if got := cfg.ResolveRelayStatePath(); got != "/tmp/custom-relays.json" {
+		t.Fatalf("ResolveRelayStatePath = %q", got)
+	}
+}

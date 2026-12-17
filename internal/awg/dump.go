@@ -23,13 +23,13 @@ type PeerRuntime struct {
 }
 
 // QueryRuntime fetches live peer stats for iface using a single `awg show <iface> dump` invocation.
-// If the interface is down or `awg` returns an error, active is false and an empty map is returned.
-func QueryRuntime(ctx context.Context, runner sysutil.Runner, iface string) (map[string]PeerRuntime, bool, error) {
+// If the interface is down or `awg` returns an error, an empty map is returned along with the error.
+func QueryRuntime(ctx context.Context, runner sysutil.Runner, iface string) (map[string]PeerRuntime, error) {
 	out, err := runner.Output(ctx, "awg", "show", iface, "dump")
 	if err != nil {
-		return map[string]PeerRuntime{}, false, err
+		return map[string]PeerRuntime{}, err
 	}
-	return ParseDump(out), true, nil
+	return ParseDump(out), nil
 }
 
 // ParseDump parses tab-separated output from `awg show <iface> dump`.

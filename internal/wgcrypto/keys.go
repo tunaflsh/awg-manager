@@ -43,12 +43,6 @@ func PublicKey(privB64 string) (string, error) {
 	return base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
 }
 
-// ValidateKey verifies that keyB64 decodes to exactly 32 bytes.
-func ValidateKey(keyB64 string) error {
-	_, err := decodeKey(keyB64)
-	return err
-}
-
 // GeneratePresharedKey generates a 32-byte random Base64 WireGuard preshared key.
 func GeneratePresharedKey() (string, error) {
 	var raw [keyLen]byte

@@ -12,7 +12,9 @@ import (
 
 	"github.com/tunaflsh/awg-manager/internal/awg"
 	"github.com/tunaflsh/awg-manager/internal/config"
+	"github.com/tunaflsh/awg-manager/internal/ddns"
 	"github.com/tunaflsh/awg-manager/internal/netwatch"
+	"github.com/tunaflsh/awg-manager/internal/relay"
 	"github.com/tunaflsh/awg-manager/internal/sysutil"
 )
 
@@ -29,12 +31,14 @@ type App struct {
 	DryRun     bool
 	JSONOutput bool
 
-	Stdout    io.Writer
-	Stderr    io.Writer
-	Runner    sysutil.Runner
-	Inspector awg.InterfaceInspector
-	Selector  netwatch.Selector
-	Watcher   netwatch.Watcher
+	Stdout        io.Writer
+	Stderr        io.Writer
+	Runner        sysutil.Runner
+	Inspector     awg.InterfaceInspector
+	Selector      netwatch.Selector
+	Watcher       netwatch.Watcher
+	DDNSProvider  ddns.Provider
+	RelayProvider relay.CloudProvider
 }
 
 // NewDefaultApp constructs an App wired to real OS backends.
@@ -53,14 +57,14 @@ func NewDefaultApp() *App {
 func NewRootCmd(app *App) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "awg-manager",
-		Short:         "Manage an AmneziaWG VPN host, peers, obfuscation, and dynamic DNS",
+		Short:         "Manage an AmneziaWG VPN host, peers, obfuscation, UDP relays, and dynamic DNS",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 	root.SetOut(app.Stdout)
 	root.SetErr(app.Stderr)
 
-	root.PersistentFlags().StringVarP(&app.ConfigPath, "config", "c", "", "path to config.toml (default: $AWG_MANAGER_CONFIG, /etc/awg-manager/config.toml, ~/.config/awg-manager/config.toml)")
+	root.PersistentFlags().StringVarP(&app.ConfigPath, "config", "c", "", "path to config.toml (default: $AWG_MANAGER_CONFIG, /etc/awg-manager/config.toml, $XDG_CONFIG_HOME/awg-manager/config.toml, ~/.config/awg-manager/config.toml)")
 	root.PersistentFlags().BoolVar(&app.DryRun, "dry-run", false, "preview planned system changes without applying them")
 	root.PersistentFlags().BoolVar(&app.JSONOutput, "json", false, "emit machine-readable JSON output where supported")
 
@@ -72,6 +76,7 @@ func NewRootCmd(app *App) *cobra.Command {
 		newParamsCmd(app),
 		newSeedCmd(app),
 		newPeerCmd(app),
+		newRelayCmd(app),
 		newDDNSCmd(app),
 		newVersionCmd(app),
 	)

@@ -216,3 +216,117 @@ func TestDaemonSIGHUPAndDeduplication(t *testing.T) {
 		t.Fatalf("Daemon.Run exited with error: %v", err)
 	}
 }
+
+func TestDaemonRelayDDNSAndStateFileWatch(t *testing.T) {
+	var relayIP atomic.Value
+	relayIP.Store("203.0.113.10")
+
+	var lastHostV6 atomic.Value
+	var lastRelayV4 atomic.Value
+	var relayCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		doms := r.URL.Query().Get("domains")
+		switch doms {
+		case "myhost":
+			lastHostV6.Store(r.URL.Query().Get("ipv6"))
+			_, _ = w.Write([]byte("OK\n\n2001:db8::1\nUPDATED\n"))
+		case "myhost-relay":
+			if r.URL.Query().Get("ipv6") != "" {
+				t.Errorf("relay ddns request must not send ipv6 param, got %q", r.URL.Query().Get("ipv6"))
+			}
+			lastRelayV4.Store(r.URL.Query().Get("ip"))
+			relayCalls.Add(1)
+			_, _ = w.Write([]byte("OK\n" + r.URL.Query().Get("ip") + "\n\nUPDATED\n"))
+		default:
+			t.Errorf("unexpected domain query: %s", r.URL.RawQuery)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "relays.json")
+	if err := os.WriteFile(stateFile, []byte(`{"active_relay":"vps1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_RELAY_DAEMON_TOK", "tok-relay")
+	cfg := config.Default().DDNS
+	cfg.Enabled = true
+	cfg.Domains = []string{"myhost"}
+	cfg.RelayDomains = []string{"myhost-relay"}
+	cfg.RefreshInterval = "1h"
+	cfg.RetryInterval = "5s"
+	cfg.Token.Env = "TEST_RELAY_DAEMON_TOK"
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provider := &DuckDNSProvider{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	resolver := NewTokenResolver(cfg.Token, fakeRunner{}, logger)
+	sel := &fakeSelector{addrs: netwatch.AddressSet{IPv6: "2001:db8::1"}}
+	watch := &fakeWatcher{ch: make(chan struct{}, 4)}
+
+	d := NewDaemon(cfg, provider, resolver, sel, watch, logger)
+	d.SetRelayStatePath(stateFile)
+	d.SetRelayPollInterval(25 * time.Millisecond)
+	d.SetRelayTargets(func() ([]RelayTarget, error) {
+		return []RelayTarget{{
+			Name:    "active",
+			Domains: []string{"myhost-relay"},
+			IPv4:    relayIP.Load().(string),
+		}}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sighup := make(chan os.Signal, 1)
+
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx, sighup) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for relayCalls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := lastRelayV4.Load(); got != "203.0.113.10" {
+		t.Fatalf("initial relay IPv4 = %v, want 203.0.113.10", got)
+	}
+	if got := lastHostV6.Load(); got != "2001:db8::1" {
+		t.Fatalf("initial host IPv6 = %v, want 2001:db8::1", got)
+	}
+
+	// Simulate relay rotation updating relays.json on disk.
+	relayIP.Store("198.51.100.20")
+	time.Sleep(20 * time.Millisecond)
+	if err := os.WriteFile(stateFile, []byte(`{"active_relay":"upcloud","ipv4":"198.51.100.20"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for relayCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := lastRelayV4.Load(); got != "198.51.100.20" {
+		t.Fatalf("rotated relay IPv4 = %v, want 198.51.100.20", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Daemon.Run exited with error: %v", err)
+	}
+}
+
+func TestRunRelaysOnceSkipsTokenWhenNoTargets(t *testing.T) {
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	cfg := config.Default().DDNS
+	cfg.Enabled = true
+	cfg.Token.Credential = "missing-cred"
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := NewDaemon(cfg, NewDuckDNSProvider(), NewTokenResolver(cfg.Token, fakeRunner{}, logger), nil, nil, logger)
+	d.SetRelayTargets(func() ([]RelayTarget, error) { return nil, nil })
+
+	out, err := d.RunRelaysOnce(context.Background(), true)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("RunRelaysOnce with empty targets should not fail on missing token: out=%+v err=%v", out, err)
+	}
+}
