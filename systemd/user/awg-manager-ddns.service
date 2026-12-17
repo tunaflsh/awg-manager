@@ -1,6 +1,7 @@
 [Unit]
 Description=awg-manager dynamic DNS updater
-After=network-online.target
+After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -11,4 +12,4 @@ RestartSec=30
 LoadCredentialEncrypted=awg-manager.ddns-token
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
