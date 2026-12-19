@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -172,18 +171,7 @@ func Doctor(
 func checkDDNSToken(runner sysutil.Runner, t config.TokenConfig) CheckResult {
 	switch {
 	case t.Credential != "":
-		var dirs []string
-		dirs = append(dirs, "/etc/credstore.encrypted", "/run/credstore.encrypted", "/usr/lib/credstore.encrypted")
-		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-			dirs = append(dirs, filepath.Join(xdg, "credstore.encrypted"))
-		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dirs = append(dirs, filepath.Join(home, ".config", "credstore.encrypted"))
-		}
-		if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
-			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
-				dirs = append(dirs, filepath.Join(u.HomeDir, ".config", "credstore.encrypted"))
-			}
-		}
+		dirs := []string{"/etc/credstore.encrypted", "/run/credstore.encrypted", "/usr/lib/credstore.encrypted"}
 		for _, dir := range dirs {
 			p := filepath.Join(dir, t.Credential)
 			if _, err := os.Stat(p); err == nil {
@@ -193,7 +181,7 @@ func checkDDNSToken(runner sysutil.Runner, t config.TokenConfig) CheckResult {
 		return CheckResult{
 			Name:   "ddns-token",
 			Status: "warn",
-			Detail: fmt.Sprintf("encrypted credential %q not found in /etc/credstore.encrypted or ~/.config/credstore.encrypted", t.Credential),
+			Detail: fmt.Sprintf("encrypted credential %q not found in /etc/credstore.encrypted", t.Credential),
 		}
 	case t.File != "":
 		info, err := os.Stat(t.File)

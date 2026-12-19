@@ -127,10 +127,18 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("peer rm failed: %v", err)
 	}
 
-	// 5. ddns status works cleanly.
+	// 5. ddns status works cleanly and prints config_file.
 	out, err = runCLI(t, "ddns", "status", "--config", cfgPath)
-	if err != nil || !strings.Contains(out, "2001:db8::cafe") || !strings.Contains(out, "systemd credential") {
+	if err != nil || !strings.Contains(out, "config_file:") || !strings.Contains(out, cfgPath) || !strings.Contains(out, "2001:db8::cafe") || !strings.Contains(out, "systemd credential") {
 		t.Fatalf("ddns status failed: out=%q err=%v", out, err)
+	}
+	outJSON, err := runCLI(t, "ddns", "status", "--json", "--config", cfgPath)
+	if err != nil {
+		t.Fatalf("ddns status --json failed: %v", err)
+	}
+	var stMap map[string]any
+	if err := json.Unmarshal([]byte(outJSON), &stMap); err != nil || stMap["config_file"] != cfgPath {
+		t.Fatalf("expected config_file=%q in ddns status JSON, got %s (err=%v)", cfgPath, outJSON, err)
 	}
 
 	// 6. sync --dry-run and setup --dry-run succeed without root.
@@ -616,5 +624,88 @@ ssh_identity = "/tmp/id_ed25519"
 	}
 	if len(ddnsProv.reqs) < 1 || ddnsProv.reqs[0].Domains[0] != "myhost-relay" || ddnsProv.reqs[0].IPv6 != "2001:db8::50" || ddnsProv.reqs[0].IPv4 != "" {
 		t.Fatalf("expected --listen-family ipv6 override to publish IPv6-only to myhost-relay, got %+v (out=%s)", ddnsProv.reqs, out)
+	}
+}
+
+type envCapturingRunner struct {
+	cleanDiffRunner
+	gotEnv []string
+}
+
+func (e *envCapturingRunner) WithEnv(env ...string) sysutil.Runner {
+	e.gotEnv = append(e.gotEnv, env...)
+	return e
+}
+
+func TestCLIRelayRotateInjectsProviderToken(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	relayStatePath := filepath.Join(tmp, "relays.json")
+	t.Setenv("TEST_UC_TOK_SRC", "uc-secret-value")
+
+	cfgContent := fmt.Sprintf(`[server]
+endpoint = "myhost.duckdns.org"
+endpoint_family = "ipv6"
+relay_state_file = %q
+
+[obfuscation]
+seed = "0123456789abcdef0123456789abcdef"
+
+[relays.upcloud]
+provider = "upcloud"
+zone = "se-sto1"
+listen_family = "ipv4"
+ssh_public_key = "/tmp/id_ed25519.pub"
+ssh_identity = "/tmp/id_ed25519"
+[relays.upcloud.token]
+env = "TEST_UC_TOK_SRC"
+`, relayStatePath)
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	desired, err := relay.RenderFiles(relay.Options{
+		RemoteHost:   "myhost.duckdns.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diffOut strings.Builder
+	for _, f := range desired {
+		fmt.Fprintf(&diffOut, "FILE_OK:%s:%s\n", f.Path, base64.StdEncoding.EncodeToString([]byte(f.Content)))
+	}
+	diffOut.WriteString("REALM_VER:Realm 2.9.6\nSVC:realm.service:active\nSVC:nftables.service:active\nSVC:realm-ddns-watch.timer:active\n")
+
+	runner := &envCapturingRunner{cleanDiffRunner: cleanDiffRunner{diffOut: []byte(diffOut.String())}}
+	cloudProv := &fakeCLICloudProvider{
+		inst: relay.ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "uc-tok-1",
+			IPv4:     "198.51.100.77",
+			IPv6:     "2001:db8::77",
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdout:        &stdout,
+		Stderr:        &stderr,
+		Runner:        runner,
+		Inspector:     cliFakeInspector{},
+		Selector:      cliFakeSelector{},
+		Watcher:       cliFakeWatcher{},
+		RelayProvider: cloudProv,
+	}
+	cmd := NewRootCmd(app)
+	cmd.SetArgs([]string{"relay", "rotate", "upcloud", "--config", cfgPath})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("relay rotate failed: %v", err)
+	}
+	if len(runner.gotEnv) != 1 || runner.gotEnv[0] != "UPCLOUD_TOKEN=uc-secret-value" {
+		t.Fatalf("expected UPCLOUD_TOKEN=uc-secret-value injected, got %v", runner.gotEnv)
 	}
 }

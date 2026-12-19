@@ -64,7 +64,7 @@ func NewRootCmd(app *App) *cobra.Command {
 	root.SetOut(app.Stdout)
 	root.SetErr(app.Stderr)
 
-	root.PersistentFlags().StringVarP(&app.ConfigPath, "config", "c", "", "path to config.toml (default: $AWG_MANAGER_CONFIG, /etc/awg-manager/config.toml, $XDG_CONFIG_HOME/awg-manager/config.toml, ~/.config/awg-manager/config.toml)")
+	root.PersistentFlags().StringVarP(&app.ConfigPath, "config", "c", "", "path to config.toml (default: $AWG_MANAGER_CONFIG or /etc/awg-manager/config.toml)")
 	root.PersistentFlags().BoolVar(&app.DryRun, "dry-run", false, "preview planned system changes without applying them")
 	root.PersistentFlags().BoolVar(&app.JSONOutput, "json", false, "emit machine-readable JSON output where supported")
 

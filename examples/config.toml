@@ -1,5 +1,5 @@
 # Example awg-manager configuration
-# Copy to /etc/awg-manager/config.toml (or run `awg-manager init`) and customize.
+# Copy to /etc/awg-manager/config.toml (or run `sudo awg-manager init`) and customize.
 
 [server]
 interface = "awg0"                  # AmneziaWG interface name (1..15 chars)
@@ -10,7 +10,7 @@ endpoint = "vpn.example.org"        # Public hostname or IP clients connect to (
 endpoint_family = "ipv4"            # Outer transport IP family of endpoint: "ipv4" (default), "ipv6", or "dual" (also drives host DDNS)
 state_dir = "/var/lib/awg-manager"  # Machine-local keys and peer registry (chmod 0700)
 awg_dir = "/etc/amnezia/amneziawg"  # Directory where <interface>.conf is rendered for awg-quick
-# relay_state_file = ""             # Optional shared path for relays.json (useful if system ddns unit + non-root CLI share relay state)
+# relay_state_file = ""             # Optional override path for relays.json (default: <state_dir>/relays.json)
 
 [client_defaults]
 dns = ["9.9.9.9"]                   # DNS servers pushed to clients
@@ -63,8 +63,8 @@ retry_interval = "30s"
 # Option 3: Environment variable
 # env = "DUCKDNS_TOKEN"
 #
-# Option 4: External command (e.g. pass with the user systemd service)
-# command = ["pass", "show", "duckdns.org/example"]
+# Option 4: External command
+# command = ["my-secret-helper", "duckdns"]
 # command_regex = '(?m)^token:\s*(.+)$'
 
 [host]
@@ -98,6 +98,8 @@ token = ""                          # e.g. "::a1b2:c3d4:e5f6:7890"
 # ports = [51820, 443]
 # listen_family = "ipv4"            # Default "ipv4"; set "ipv6" or "dual" as needed
 # remote_family = "ipv4"            # Optional; inherits server.endpoint_family
-# ssh_public_key = "~/.ssh/id_ed25519.pub"
-# ssh_identity = "~/.ssh/id_ed25519"
+# ssh_public_key = "/var/lib/awg-manager/relay_ed25519.pub"
+# ssh_identity = "/var/lib/awg-manager/relay_ed25519"
 # disable_provider_firewall = true  # Disable UpCloud outer firewall (VM manages its own nftables)
+# [relays.upcloud.token]            # Optional provider API token (injected as UPCLOUD_TOKEN)
+# credential = "awg-manager.upcloud-token"

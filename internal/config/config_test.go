@@ -172,6 +172,30 @@ func TestResolvePathPrecedence(t *testing.T) {
 	if got, err := ResolvePath(""); err != nil || got != "/env/config.toml" {
 		t.Fatalf("env ResolvePath = (%q, %v)", got, err)
 	}
+
+	// $XDG_CONFIG_HOME / ~/.config must be ignored even when present.
+	t.Setenv("AWG_MANAGER_CONFIG", "")
+	if got, err := ResolvePath(""); err == nil && got == xdgCfg {
+		t.Fatalf("ResolvePath must ignore user XDG config %s, got %q", xdgCfg, got)
+	}
+
+	// ResolveRelayStatePath ignores XDG_STATE_HOME and SUDO_USER, always using <state_dir>/relays.json unless overridden.
+	t.Setenv("AWG_MANAGER_RELAY_STATE", "")
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("SUDO_USER", "someuser")
+	cfg := Default()
+	cfg.Server.StateDir = "/var/lib/awg-manager"
+	if got := cfg.ResolveRelayStatePath(); got != "/var/lib/awg-manager/relays.json" {
+		t.Fatalf("ResolveRelayStatePath = %q, want /var/lib/awg-manager/relays.json", got)
+	}
+	cfg.Server.RelayStateFile = "/run/awg/custom-relays.json"
+	if got := cfg.ResolveRelayStatePath(); got != "/run/awg/custom-relays.json" {
+		t.Fatalf("ResolveRelayStatePath explicit = %q", got)
+	}
+	t.Setenv(EnvRelayStatePath, "/tmp/env-relays.json")
+	if got := cfg.ResolveRelayStatePath(); got != "/tmp/env-relays.json" {
+		t.Fatalf("ResolveRelayStatePath env = %q", got)
+	}
 }
 
 func TestParseRelaysAndValidation(t *testing.T) {
@@ -452,5 +476,33 @@ remote_family = "ipv6"
 	}
 	if ep, err := mixedCfg.ResolveRelayEndpoint("v6lit", 0); err != nil || ep != "[2001:db8::60]:51820" {
 		t.Fatalf("ResolveRelayEndpoint v6lit = (%q, %v)", ep, err)
+	}
+
+	// [relays.<name>.token] validation.
+	validTokRaw := `
+[server]
+endpoint = "vpn.example.org"
+[obfuscation]
+seed = "abcdef"
+[relays.upcloud]
+provider = "upcloud"
+zone = "se-sto1"
+[relays.upcloud.token]
+credential = "awg-manager.upcloud-token"
+`
+	tokCfg, err := Parse([]byte(validTokRaw))
+	if err != nil {
+		t.Fatalf("valid relay token config failed: %v", err)
+	}
+	if !tokCfg.Relays["upcloud"].HasToken() || tokCfg.Relays["upcloud"].Token.Credential != "awg-manager.upcloud-token" {
+		t.Fatalf("unexpected relay token: %+v", tokCfg.Relays["upcloud"].Token)
+	}
+	badMultiTok := validTokRaw + "env = \"UPCLOUD_TOKEN\"\n"
+	if _, err := Parse([]byte(badMultiTok)); err == nil || !strings.Contains(err.Error(), "relays.upcloud.token must configure exactly one") {
+		t.Fatalf("expected multi-source relay token error, got %v", err)
+	}
+	badCredPath := strings.ReplaceAll(validTokRaw, "awg-manager.upcloud-token", "../escape")
+	if _, err := Parse([]byte(badCredPath)); err == nil || !strings.Contains(err.Error(), "relays.upcloud.token.credential") {
+		t.Fatalf("expected invalid relay credential path error, got %v", err)
 	}
 }

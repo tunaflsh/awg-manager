@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -187,8 +186,18 @@ type RelayConfig struct {
 	Zone                    string   `toml:"zone"`
 	Plan                    string   `toml:"plan"`
 	OS                      string   `toml:"os"`
-	SSHPublicKey            string   `toml:"ssh_public_key"`
-	DisableProviderFirewall *bool    `toml:"disable_provider_firewall"`
+	SSHPublicKey            string      `toml:"ssh_public_key"`
+	DisableProviderFirewall *bool       `toml:"disable_provider_firewall"`
+	Token                   TokenConfig `toml:"token"`
+}
+
+// HasToken reports whether any token backend field is set on this relay.
+func (r RelayConfig) HasToken() bool {
+	return r.Token.Credential != "" ||
+		r.Token.Env != "" ||
+		r.Token.File != "" ||
+		len(r.Token.Command) > 0 ||
+		r.Token.CommandRegex != ""
 }
 
 // ExpandHome expands a leading "~/" to the current user's home directory.
@@ -303,31 +312,13 @@ func (r RelayConfig) ShouldDisableProviderFirewall() bool {
 }
 
 // ResolveRelayStatePath returns the path to the non-secret relay runtime state JSON file.
-// Precedence: $AWG_MANAGER_RELAY_STATE > server.relay_state_file >
-// (non-root) $XDG_STATE_HOME/awg-manager/relays.json >
-// (root via sudo when invoking user has a relay state file) /home/<SUDO_USER>/.local/state/awg-manager/relays.json >
-// <server.state_dir>/relays.json.
+// Precedence: $AWG_MANAGER_RELAY_STATE > server.relay_state_file > <server.state_dir>/relays.json.
 func (c *Config) ResolveRelayStatePath() string {
 	if env := strings.TrimSpace(os.Getenv(EnvRelayStatePath)); env != "" {
 		return ExpandHome(env)
 	}
 	if explicit := ExpandHome(c.Server.RelayStateFile); explicit != "" {
 		return explicit
-	}
-	if os.Geteuid() != 0 {
-		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-			return filepath.Join(xdg, "awg-manager", "relays.json")
-		}
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return filepath.Join(home, ".local", "state", "awg-manager", "relays.json")
-		}
-	} else if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
-		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
-			candidate := filepath.Join(u.HomeDir, ".local", "state", "awg-manager", "relays.json")
-			if _, err := os.Stat(candidate); err == nil {
-				return candidate
-			}
-		}
 	}
 	return filepath.Join(c.Server.StateDir, "relays.json")
 }
@@ -418,7 +409,6 @@ func Default() Config {
 // 1. explicit CLI flag
 // 2. AWG_MANAGER_CONFIG environment variable
 // 3. /etc/awg-manager/config.toml
-// 4. $XDG_CONFIG_HOME/awg-manager/config.toml or ~/.config/awg-manager/config.toml
 func ResolvePath(explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
@@ -427,19 +417,13 @@ func ResolvePath(explicit string) (string, error) {
 		return env, nil
 	}
 
-	candidates := []string{DefaultSystemConfigPath}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		candidates = append(candidates, filepath.Join(xdg, "awg-manager", "config.toml"))
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, ".config", "awg-manager", "config.toml"))
-	}
-
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
+	if _, err := os.Stat(DefaultSystemConfigPath); err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("config file not found (%s); run `sudo awg-manager init` or pass --config", DefaultSystemConfigPath)
 		}
+		return "", fmt.Errorf("stat config %s: %w", DefaultSystemConfigPath, err)
 	}
-	return "", fmt.Errorf("config file not found (searched: %s); run `awg-manager init` or pass --config", strings.Join(candidates, ", "))
+	return DefaultSystemConfigPath, nil
 }
 
 // Load reads, decodes, and validates a TOML config file.
@@ -656,33 +640,7 @@ func (c *Config) Validate() error {
 			addErr("ddns.retry_interval %q must be a valid duration >= 5s", c.DDNS.RetryInterval)
 		}
 
-		sources := 0
-		if c.DDNS.Token.Credential != "" {
-			sources++
-			if strings.Contains(c.DDNS.Token.Credential, "/") || strings.Contains(c.DDNS.Token.Credential, "..") {
-				addErr("ddns.token.credential %q must be a plain credential name (no path separators)", c.DDNS.Token.Credential)
-			}
-		}
-		if c.DDNS.Token.Env != "" {
-			sources++
-		}
-		if c.DDNS.Token.File != "" {
-			sources++
-		}
-		if len(c.DDNS.Token.Command) > 0 {
-			sources++
-		}
-		if sources != 1 {
-			addErr("ddns.token must configure exactly one of: credential, env, file, or command (got %d)", sources)
-		}
-		if c.DDNS.Token.CommandRegex != "" {
-			re, err := regexp.Compile(c.DDNS.Token.CommandRegex)
-			if err != nil {
-				addErr("ddns.token.command_regex is invalid: %v", err)
-			} else if re.NumSubexp() < 1 {
-				addErr("ddns.token.command_regex must contain at least one capture group (...)")
-			}
-		}
+		validateTokenConfig("ddns.token", c.DDNS.Token, addErr)
 	}
 
 	// [host]
@@ -809,9 +767,42 @@ func (c *Config) Validate() error {
 		if r.Zone != "" && strings.ContainsAny(r.Zone, " \t\r\n") {
 			addErr("relays.%s.zone %q must not contain whitespace", name, r.Zone)
 		}
+		if r.HasToken() {
+			validateTokenConfig("relays."+name+".token", r.Token, addErr)
+		}
 	}
 
 	return errors.Join(errs...)
+}
+
+func validateTokenConfig(prefix string, t TokenConfig, addErr func(string, ...any)) {
+	sources := 0
+	if t.Credential != "" {
+		sources++
+		if strings.Contains(t.Credential, "/") || strings.Contains(t.Credential, "..") {
+			addErr("%s.credential %q must be a plain credential name (no path separators)", prefix, t.Credential)
+		}
+	}
+	if t.Env != "" {
+		sources++
+	}
+	if t.File != "" {
+		sources++
+	}
+	if len(t.Command) > 0 {
+		sources++
+	}
+	if sources != 1 {
+		addErr("%s must configure exactly one of: credential, env, file, or command (got %d)", prefix, sources)
+	}
+	if t.CommandRegex != "" {
+		re, err := regexp.Compile(t.CommandRegex)
+		if err != nil {
+			addErr("%s.command_regex is invalid: %v", prefix, err)
+		} else if re.NumSubexp() < 1 {
+			addErr("%s.command_regex must contain at least one capture group (...)", prefix)
+		}
+	}
 }
 
 // TemplateOptions controls values filled into the starter config rendered by `init`.
@@ -885,7 +876,7 @@ endpoint = %q
 endpoint_family = %q        # Outer transport IP family of endpoint: "ipv4", "ipv6", or "dual" (also drives host DDNS)
 state_dir = %q
 awg_dir = %q
-# relay_state_file = ""     # Optional shared path for relays.json (useful when system ddns unit and non-root CLI share relay state)
+# relay_state_file = ""     # Optional override path for relays.json (default: <state_dir>/relays.json)
 
 [client_defaults]
 dns = ["9.9.9.9"]
@@ -930,8 +921,8 @@ retry_interval = "30s"
 # file = "/etc/awg-manager/duckdns.token"
 # 3. Environment variable:
 # env = "DUCKDNS_TOKEN"
-# 4. External command (e.g. pass with the user unit):
-# command = ["pass", "show", "duckdns.org/example"]
+# 4. External command:
+# command = ["my-secret-helper", "duckdns"]
 # command_regex = '(?m)^token:\s*(.+)$'
 
 [host]
@@ -965,9 +956,11 @@ token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
 # ports = [51820, 443]
 # listen_family = "ipv4"             # Default "ipv4"; set "ipv6" or "dual" as needed
 # remote_family = "ipv4"             # Optional; inherits server.endpoint_family
-# ssh_public_key = "~/.ssh/id_ed25519.pub"
-# ssh_identity = "~/.ssh/id_ed25519"
+# ssh_public_key = "/var/lib/awg-manager/relay_ed25519.pub"
+# ssh_identity = "/var/lib/awg-manager/relay_ed25519"
 # disable_provider_firewall = true   # Disable UpCloud outer firewall (VM manages its own nftables)
+# [relays.upcloud.token]             # Optional provider API token (injected as UPCLOUD_TOKEN)
+# credential = "awg-manager.upcloud-token"
 `,
 		o.Interface, o.Subnet, o.ListenPort, o.MTU, o.Endpoint, o.EndpointFamily, o.StateDir, o.AWGDir,
 		o.Seed,

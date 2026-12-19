@@ -33,8 +33,6 @@ install: build
 	install -Dm644 firewalld/services/awg-manager.xml $(DESTDIR)$(PREFIX)/lib/firewalld/services/awg-manager.xml
 	sed 's|/usr/bin/awg-manager|$(PREFIX)/bin/awg-manager|g' systemd/system/awg-manager-ddns.service \
 		| install -Dm644 /dev/stdin $(DESTDIR)$(PREFIX)/lib/systemd/system/awg-manager-ddns.service
-	sed 's|/usr/bin/awg-manager|$(PREFIX)/bin/awg-manager|g' systemd/user/awg-manager-ddns.service \
-		| install -Dm644 /dev/stdin $(DESTDIR)$(PREFIX)/lib/systemd/user/awg-manager-ddns.service
 
 clean:
 	rm -f $(BINARY) coverage.out

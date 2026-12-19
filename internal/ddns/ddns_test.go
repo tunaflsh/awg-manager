@@ -504,3 +504,55 @@ func TestDaemonRunRelayOnly(t *testing.T) {
 		t.Fatalf("relay-only Daemon.Run exited with error: %v", err)
 	}
 }
+
+type captureCmdRunner struct {
+	fakeRunner
+	lastName string
+	lastArgs []string
+}
+
+func (c *captureCmdRunner) Output(_ context.Context, name string, args ...string) ([]byte, error) {
+	c.lastName = name
+	c.lastArgs = append([]string(nil), args...)
+	return c.out, c.err
+}
+
+func TestTokenResolverSystemdCredsDecryptFallback(t *testing.T) {
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	tmp := t.TempDir()
+	credName := "awg-manager.ddns-token"
+	credPath := filepath.Join(tmp, credName)
+	if err := os.WriteFile(credPath, []byte("encrypted-blob"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &captureCmdRunner{fakeRunner: fakeRunner{out: []byte("  decrypted-tok  \n")}}
+	r := NewTokenResolver(config.TokenConfig{Credential: credName}, runner, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.credstoreDirs = []string{tmp}
+
+	tok, err := r.Resolve(context.Background())
+	if err != nil {
+		t.Fatalf("Resolve fallback failed: %v", err)
+	}
+	if tok != "decrypted-tok" {
+		t.Fatalf("tok = %q, want decrypted-tok", tok)
+	}
+	wantArgs := []string{"decrypt", "--name=" + credName, credPath, "-"}
+	if runner.lastName != "systemd-creds" || strings.Join(runner.lastArgs, " ") != strings.Join(wantArgs, " ") {
+		t.Fatalf("unexpected command: %s %v", runner.lastName, runner.lastArgs)
+	}
+
+	// Nil runner fails cleanly without panicking.
+	rNil := NewTokenResolver(config.TokenConfig{Credential: credName}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rNil.credstoreDirs = []string{tmp}
+	if _, err := rNil.Resolve(context.Background()); err == nil || !strings.Contains(err.Error(), "no command runner") {
+		t.Fatalf("expected clean nil-runner error, got %v", err)
+	}
+
+	// Missing credential errors cleanly.
+	rMissing := NewTokenResolver(config.TokenConfig{Credential: "missing-cred"}, runner, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rMissing.credstoreDirs = []string{tmp}
+	if _, err := rMissing.Resolve(context.Background()); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing credential error, got %v", err)
+	}
+}

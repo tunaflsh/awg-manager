@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"sort"
 	"strconv"
@@ -13,7 +15,20 @@ import (
 	"github.com/tunaflsh/awg-manager/internal/config"
 	"github.com/tunaflsh/awg-manager/internal/ddns"
 	"github.com/tunaflsh/awg-manager/internal/relay"
+	"github.com/tunaflsh/awg-manager/internal/sysutil"
 )
+
+func runnerForRelay(ctx context.Context, app *App, rCfg config.RelayConfig) (sysutil.Runner, error) {
+	if !rCfg.HasToken() || !strings.EqualFold(strings.TrimSpace(rCfg.Provider), "upcloud") {
+		return app.Runner, nil
+	}
+	logger := slog.New(slog.NewTextHandler(app.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	tok, err := ddns.NewTokenResolver(rCfg.Token, app.Runner, logger).Resolve(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load relay provider token: %w", err)
+	}
+	return sysutil.WithEnv(app.Runner, "UPCLOUD_TOKEN="+tok), nil
+}
 
 func newRelayCmd(app *App) *cobra.Command {
 	relayCmd := &cobra.Command{
@@ -401,7 +416,15 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				progressLog = nil
 			}
 
-			res, err := relay.Rotate(cmd.Context(), app.Runner, relay.RotateOptions{
+			runner := app.Runner
+			if !app.DryRun {
+				runner, err = runnerForRelay(cmd.Context(), app, rCfg)
+				if err != nil {
+					return err
+				}
+			}
+
+			res, err := relay.Rotate(cmd.Context(), runner, relay.RotateOptions{
 				RelayName:            name,
 				RelayCfg:             rCfg,
 				RelayOpts:            relayOpts,
@@ -626,7 +649,17 @@ func newRelayDownCmd(app *App) *cobra.Command {
 				progressLog = nil
 			}
 
-			res, err := relay.Down(cmd.Context(), app.Runner, relay.DownOptions{
+			runner := app.Runner
+			if !app.DryRun {
+				if rCfg, ok := cfg.Relays[name]; ok {
+					runner, err = runnerForRelay(cmd.Context(), app, rCfg)
+					if err != nil {
+						return err
+					}
+				}
+			}
+
+			res, err := relay.Down(cmd.Context(), runner, relay.DownOptions{
 				RelayName:     name,
 				FallbackRelay: relay.DefaultRelayName(cfg),
 				StateStore:    store,

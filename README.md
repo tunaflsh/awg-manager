@@ -46,21 +46,25 @@ sudo awg-manager doctor
 
 ## Configuration
 
-`awg-manager` loads configuration from `--config`, `$AWG_MANAGER_CONFIG`, `/etc/awg-manager/config.toml`, or `~/.config/awg-manager/config.toml`. See [examples/config.toml](examples/config.toml) for all options.
+`awg-manager` uses a single root-owned configuration file: `--config`, `$AWG_MANAGER_CONFIG`, or `/etc/awg-manager/config.toml`. See [examples/config.toml](examples/config.toml) for all options.
 
-Keys and peer state are stored separately in `/var/lib/awg-manager/state.json` (`0600`). Non-secret relay runtime state (active relay selection and live managed cloud VM metadata) is stored in `relays.json` (default: `$XDG_STATE_HOME/awg-manager/relays.json` or `~/.local/state/awg-manager/relays.json` for non-root users, `/var/lib/awg-manager/relays.json` for root; override via `server.relay_state_file` or `$AWG_MANAGER_RELAY_STATE` when sharing state between a system `awg-manager-ddns.service` and non-root `relay` CLI invocations).
+Keys and peer state are stored in `/var/lib/awg-manager/state.json` (`0600`). Non-secret relay runtime state (active relay selection and live managed cloud VM metadata) is stored in `/var/lib/awg-manager/relays.json` (overridable via `server.relay_state_file` or `$AWG_MANAGER_RELAY_STATE`).
 
 ### Dynamic DNS
 
-Enable `[ddns]` in `config.toml` and configure one token source under `[ddns.token]`: `credential` (`systemd-creds`), `file`, `env`, or `command`.
+Enable `[ddns]` in `/etc/awg-manager/config.toml` and configure one token source under `[ddns.token]`: `credential` (`systemd-creds`), `file`, `env`, or `command`. Host DDNS publishes the record type(s) matching `server.endpoint_family` (`"ipv4"` default, `"ipv6"`, or `"dual"`).
 
-Both `awg-manager-ddns.service` units ship with `LoadCredentialEncrypted=awg-manager.ddns-token` (ignored if absent):
+`awg-manager-ddns.service` ships with `LoadCredentialEncrypted=awg-manager.ddns-token` (ignored if absent); CLI commands also decrypt credentials directly from `/etc/credstore.encrypted/` via `systemd-creds decrypt`:
 
 ```bash
 printf '%s' "$DUCKDNS_TOKEN" | sudo systemd-creds encrypt --name=awg-manager.ddns-token - /etc/credstore.encrypted/awg-manager.ddns-token
 ```
 
 ```toml
+[server]
+endpoint = "myhost.duckdns.org"
+endpoint_family = "ipv6"
+
 [ddns]
 enabled = true
 domains = ["myhost"]
@@ -69,7 +73,7 @@ domains = ["myhost"]
 credential = "awg-manager.ddns-token"
 ```
 
-Then enable the system unit (or `--user` for interactive `pass`/GPG setups):
+Then enable the system unit:
 
 ```bash
 sudo systemctl enable --now awg-manager-ddns.service
@@ -102,8 +106,11 @@ provider = "upcloud"
 zone = "se-sto1"
 ports = [51820, 443]
 listen_family = "ipv4"
-ssh_public_key = "~/.ssh/id_ed25519.pub"
-ssh_identity = "~/.ssh/id_ed25519"
+ssh_public_key = "/var/lib/awg-manager/relay_ed25519.pub"
+ssh_identity = "/var/lib/awg-manager/relay_ed25519"
+# Optional encrypted provider token injected as UPCLOUD_TOKEN:
+# [relays.upcloud.token]
+# credential = "awg-manager.upcloud-token"
 ```
 
 Provision, inspect, rotate, and tear down relays directly from the CLI:

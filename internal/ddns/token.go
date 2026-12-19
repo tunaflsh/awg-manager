@@ -18,11 +18,18 @@ import (
 
 const commandTokenTimeout = 30 * time.Second
 
-// TokenResolver loads DDNS API tokens from systemd credentials, files, env vars, or commands.
+var defaultCredstoreDirs = []string{
+	"/etc/credstore.encrypted",
+	"/run/credstore.encrypted",
+	"/usr/lib/credstore.encrypted",
+}
+
+// TokenResolver loads DDNS and relay provider API tokens from systemd credentials, files, env vars, or commands.
 type TokenResolver struct {
-	cfg    config.TokenConfig
-	runner sysutil.Runner
-	logger *slog.Logger
+	cfg           config.TokenConfig
+	runner        sysutil.Runner
+	logger        *slog.Logger
+	credstoreDirs []string
 }
 
 // NewTokenResolver creates a TokenResolver.
@@ -38,7 +45,7 @@ func NewTokenResolver(cfg config.TokenConfig, runner sysutil.Runner, logger *slo
 func (r *TokenResolver) SourceDescription() string {
 	switch {
 	case r.cfg.Credential != "":
-		return fmt.Sprintf("systemd credential %q ($CREDENTIALS_DIRECTORY/%s)", r.cfg.Credential, r.cfg.Credential)
+		return fmt.Sprintf("systemd credential %q", r.cfg.Credential)
 	case r.cfg.File != "":
 		return fmt.Sprintf("file %s", r.cfg.File)
 	case r.cfg.Env != "":
@@ -54,20 +61,43 @@ func (r *TokenResolver) SourceDescription() string {
 func (r *TokenResolver) Resolve(ctx context.Context) (string, error) {
 	switch {
 	case r.cfg.Credential != "":
-		dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY"))
-		if dir == "" {
-			return "", fmt.Errorf("CREDENTIALS_DIRECTORY is not set (configure LoadCredentialEncrypted=%s in systemd unit)", r.cfg.Credential)
+		if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
+			path := filepath.Join(dir, r.cfg.Credential)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return "", fmt.Errorf("read systemd credential %s: %w", path, err)
+			}
+			tok := strings.TrimSpace(string(raw))
+			if tok == "" {
+				return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
+			}
+			return tok, nil
 		}
-		path := filepath.Join(dir, r.cfg.Credential)
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return "", fmt.Errorf("read systemd credential %s: %w", path, err)
+		dirs := r.credstoreDirs
+		if len(dirs) == 0 {
+			dirs = defaultCredstoreDirs
 		}
-		tok := strings.TrimSpace(string(raw))
-		if tok == "" {
-			return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
+		for _, dir := range dirs {
+			credPath := filepath.Join(dir, r.cfg.Credential)
+			if _, err := os.Stat(credPath); err != nil {
+				continue
+			}
+			if r.runner == nil {
+				return "", fmt.Errorf("CREDENTIALS_DIRECTORY is not set and no command runner is available to decrypt %s", credPath)
+			}
+			cmdCtx, cancel := context.WithTimeout(ctx, commandTokenTimeout)
+			defer cancel()
+			out, err := r.runner.Output(cmdCtx, "systemd-creds", "decrypt", "--name="+r.cfg.Credential, credPath, "-")
+			if err != nil {
+				return "", fmt.Errorf("decrypt systemd credential %s: %w", credPath, err)
+			}
+			tok := strings.TrimSpace(string(out))
+			if tok == "" {
+				return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
+			}
+			return tok, nil
 		}
-		return tok, nil
+		return "", fmt.Errorf("systemd credential %q not found (CREDENTIALS_DIRECTORY is unset and /etc/credstore.encrypted/%s does not exist)", r.cfg.Credential, r.cfg.Credential)
 
 	case r.cfg.Env != "":
 		tok := strings.TrimSpace(os.Getenv(r.cfg.Env))

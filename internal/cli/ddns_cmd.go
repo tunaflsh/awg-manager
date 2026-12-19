@@ -204,7 +204,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 		Short: "Inspect configured DDNS settings, host global IP address(es), and relay DDNS targets",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg, _, err := app.loadConfig()
+			cfg, cfgPath, err := app.loadConfig()
 			if err != nil {
 				return err
 			}
@@ -240,6 +240,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 
 			defaultRelay := relay.DefaultRelayName(cfg)
 			status := map[string]any{
+				"config_file":        cfgPath,
 				"enabled":            cfg.DDNS.Enabled,
 				"provider":           cfg.DDNS.Provider,
 				"domains":            cfg.DDNS.Domains,
@@ -266,6 +267,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			if app.JSONOutput {
 				return app.writeJSON(status)
 			}
+			fmt.Fprintf(app.Stdout, "config_file:   %s\n", cfgPath)
 			fmt.Fprintf(app.Stdout, "enabled:       %v\n", cfg.DDNS.Enabled)
 			fmt.Fprintf(app.Stdout, "provider:      %s\n", cfg.DDNS.Provider)
 			if hasHost {

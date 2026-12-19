@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -18,11 +19,32 @@ type Runner interface {
 }
 
 // ExecRunner executes real commands via os/exec.
-type ExecRunner struct{}
+type ExecRunner struct {
+	Env []string
+}
 
 // NewExecRunner returns a Runner backed by os/exec.
 func NewExecRunner() *ExecRunner {
 	return &ExecRunner{}
+}
+
+// WithEnv returns a copy of r with additional KEY=VALUE environment entries appended.
+func (r *ExecRunner) WithEnv(env ...string) Runner {
+	merged := make([]string, 0, len(r.Env)+len(env))
+	merged = append(merged, r.Env...)
+	merged = append(merged, env...)
+	return &ExecRunner{Env: merged}
+}
+
+// WithEnv appends environment entries to r when supported (ExecRunner or custom fakes implementing WithEnv).
+func WithEnv(r Runner, env ...string) Runner {
+	if len(env) == 0 || r == nil {
+		return r
+	}
+	if we, ok := r.(interface{ WithEnv(...string) Runner }); ok {
+		return we.WithEnv(env...)
+	}
+	return r
 }
 
 // Run executes name with args and returns an error containing stderr output on failure.
@@ -39,6 +61,9 @@ func (r *ExecRunner) Output(ctx context.Context, name string, args ...string) ([
 // RunWithStdin executes name with args and optional stdin, returning stdout.
 func (r *ExecRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if len(r.Env) > 0 {
+		cmd.Env = append(os.Environ(), r.Env...)
+	}
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
