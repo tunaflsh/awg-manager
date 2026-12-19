@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -77,7 +78,7 @@ func Doctor(
 	if raw, err := os.ReadFile(procForwardV4); err == nil && strings.TrimSpace(string(raw)) == "1" {
 		checks = append(checks, CheckResult{Name: "ip-forward", Status: "pass", Detail: "net.ipv4.ip_forward = 1"})
 	} else {
-		checks = append(checks, CheckResult{Name: "ip-forward", Status: "fail", Detail: "net.ipv4.ip_forward is not enabled (install sysctl.d/30-awg-manager.conf and run `sysctl --system`)"})
+		checks = append(checks, CheckResult{Name: "ip-forward", Status: "fail", Detail: "net.ipv4.ip_forward is not enabled (install sysctl.d/30-awg-manager.conf and run `sudo sysctl --system`)"})
 	}
 
 	// 3. State store
@@ -162,47 +163,74 @@ func Doctor(
 				})
 			}
 		}
-		checks = append(checks, checkDDNSToken(runner, cfg.DDNS.Token))
+		checks = append(checks, checkToken("ddns-token", runner, cfg.DDNS.Token))
+	}
+
+	// 8. Relay provider tokens
+	for _, name := range cfg.RelayNames() {
+		r := cfg.Relays[name]
+		if r.HasToken() {
+			checks = append(checks, checkToken("relay-token:"+name, runner, r.Token))
+		}
 	}
 
 	return checks
 }
 
-func checkDDNSToken(runner sysutil.Runner, t config.TokenConfig) CheckResult {
+func checkToken(checkName string, runner sysutil.Runner, t config.TokenConfig) CheckResult {
 	switch {
 	case t.Credential != "":
 		dirs := []string{"/etc/credstore.encrypted", "/run/credstore.encrypted", "/usr/lib/credstore.encrypted"}
+		var (
+			permErr  error
+			permPath string
+		)
 		for _, dir := range dirs {
 			p := filepath.Join(dir, t.Credential)
 			if _, err := os.Stat(p); err == nil {
-				return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", p)}
+				if strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")) == "" {
+					if _, lookErr := runner.LookPath("systemd-creds"); lookErr != nil {
+						return CheckResult{Name: checkName, Status: "warn", Detail: fmt.Sprintf("encrypted credential present at %s but systemd-creds not found in PATH", p)}
+					}
+				}
+				return CheckResult{Name: checkName, Status: "pass", Detail: fmt.Sprintf("encrypted credential present at %s", p)}
+			} else if errors.Is(err, os.ErrPermission) && permErr == nil {
+				permErr = err
+				permPath = p
+			}
+		}
+		if permErr != nil {
+			return CheckResult{
+				Name:   checkName,
+				Status: "warn",
+				Detail: fmt.Sprintf("cannot inspect %s: %v (try running with sudo)", permPath, permErr),
 			}
 		}
 		return CheckResult{
-			Name:   "ddns-token",
+			Name:   checkName,
 			Status: "warn",
 			Detail: fmt.Sprintf("encrypted credential %q not found in /etc/credstore.encrypted", t.Credential),
 		}
 	case t.File != "":
 		info, err := os.Stat(t.File)
 		if err != nil {
-			return CheckResult{Name: "ddns-token", Status: "fail", Detail: fmt.Sprintf("token file %s unreadable: %v", t.File, err)}
+			return CheckResult{Name: checkName, Status: "fail", Detail: fmt.Sprintf("token file %s unreadable: %v", t.File, err)}
 		}
 		if perm := info.Mode().Perm(); perm&0o077 != 0 {
-			return CheckResult{Name: "ddns-token", Status: "warn", Detail: fmt.Sprintf("token file %s has wide mode %04o (recommend 0600)", t.File, perm)}
+			return CheckResult{Name: checkName, Status: "warn", Detail: fmt.Sprintf("token file %s has wide mode %04o (recommend 0600)", t.File, perm)}
 		}
-		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("token file %s present (mode %04o)", t.File, info.Mode().Perm())}
+		return CheckResult{Name: checkName, Status: "pass", Detail: fmt.Sprintf("token file %s present (mode %04o)", t.File, info.Mode().Perm())}
 	case t.Env != "":
 		if strings.TrimSpace(os.Getenv(t.Env)) == "" {
-			return CheckResult{Name: "ddns-token", Status: "warn", Detail: fmt.Sprintf("env var $%s is not set in current shell", t.Env)}
+			return CheckResult{Name: checkName, Status: "warn", Detail: fmt.Sprintf("env var $%s is not set in current shell", t.Env)}
 		}
-		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("env var $%s is set", t.Env)}
+		return CheckResult{Name: checkName, Status: "pass", Detail: fmt.Sprintf("env var $%s is set", t.Env)}
 	case len(t.Command) > 0:
 		if _, err := runner.LookPath(t.Command[0]); err != nil {
-			return CheckResult{Name: "ddns-token", Status: "fail", Detail: fmt.Sprintf("token command binary %q not found in PATH", t.Command[0])}
+			return CheckResult{Name: checkName, Status: "fail", Detail: fmt.Sprintf("token command binary %q not found in PATH", t.Command[0])}
 		}
-		return CheckResult{Name: "ddns-token", Status: "pass", Detail: fmt.Sprintf("command backend configured (%s)", t.Command[0])}
+		return CheckResult{Name: checkName, Status: "pass", Detail: fmt.Sprintf("command backend configured (%s)", t.Command[0])}
 	default:
-		return CheckResult{Name: "ddns-token", Status: "fail", Detail: "no token source configured"}
+		return CheckResult{Name: checkName, Status: "fail", Detail: "no token source configured"}
 	}
 }

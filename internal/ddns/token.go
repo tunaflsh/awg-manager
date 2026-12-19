@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -64,22 +65,33 @@ func (r *TokenResolver) Resolve(ctx context.Context) (string, error) {
 		if dir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); dir != "" {
 			path := filepath.Join(dir, r.cfg.Credential)
 			raw, err := os.ReadFile(path)
-			if err != nil {
+			if err == nil {
+				tok := strings.TrimSpace(string(raw))
+				if tok == "" {
+					return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
+				}
+				return tok, nil
+			}
+			if !errors.Is(err, os.ErrNotExist) {
 				return "", fmt.Errorf("read systemd credential %s: %w", path, err)
 			}
-			tok := strings.TrimSpace(string(raw))
-			if tok == "" {
-				return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
-			}
-			return tok, nil
+			// Fall through to credstoreDirs when CREDENTIALS_DIRECTORY doesn't include this credential.
 		}
 		dirs := r.credstoreDirs
 		if len(dirs) == 0 {
 			dirs = defaultCredstoreDirs
 		}
+		var (
+			permErr  error
+			permPath string
+		)
 		for _, dir := range dirs {
 			credPath := filepath.Join(dir, r.cfg.Credential)
 			if _, err := os.Stat(credPath); err != nil {
+				if errors.Is(err, os.ErrPermission) && permErr == nil {
+					permErr = err
+					permPath = credPath
+				}
 				continue
 			}
 			if r.runner == nil {
@@ -96,6 +108,9 @@ func (r *TokenResolver) Resolve(ctx context.Context) (string, error) {
 				return "", fmt.Errorf("systemd credential %s is empty", r.cfg.Credential)
 			}
 			return tok, nil
+		}
+		if permErr != nil {
+			return "", fmt.Errorf("stat systemd credential %s: %w", permPath, permErr)
 		}
 		return "", fmt.Errorf("systemd credential %q not found (CREDENTIALS_DIRECTORY is unset and /etc/credstore.encrypted/%s does not exist)", r.cfg.Credential, r.cfg.Credential)
 
@@ -125,6 +140,9 @@ func (r *TokenResolver) Resolve(ctx context.Context) (string, error) {
 		return tok, nil
 
 	case len(r.cfg.Command) > 0:
+		if r.runner == nil {
+			return "", fmt.Errorf("no command runner is available to execute token command %q", r.cfg.Command[0])
+		}
 		cmdCtx, cancel := context.WithTimeout(ctx, commandTokenTimeout)
 		defer cancel()
 		out, err := r.runner.Output(cmdCtx, r.cfg.Command[0], r.cfg.Command[1:]...)
@@ -134,7 +152,7 @@ func (r *TokenResolver) Resolve(ctx context.Context) (string, error) {
 		return extractTokenFromOutput(out, r.cfg.CommandRegex)
 
 	default:
-		return "", fmt.Errorf("no ddns token source configured")
+		return "", fmt.Errorf("no token source configured")
 	}
 }
 

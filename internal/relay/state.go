@@ -19,8 +19,7 @@ import (
 const CurrentStateVersion = 1
 
 // RuntimeState holds non-secret runtime relay metadata (active relay selection and
-// live cloud-provisioned relay instances). Stored separately from state.json so
-// non-root CLI commands and user systemd DDNS daemons can share it without root.
+// live cloud-provisioned relay instances).
 type RuntimeState struct {
 	Version     int                        `json:"version"`
 	ActiveRelay string                     `json:"active_relay,omitempty"`
@@ -36,14 +35,30 @@ type ManagedInstance struct {
 	Zone      string    `json:"zone,omitempty"`
 	Plan      string    `json:"plan,omitempty"`
 	OS        string    `json:"os,omitempty"`
-	IPv4      string    `json:"ipv4,omitempty"`
-	IPv6      string    `json:"ipv6,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	IPv4         string    `json:"ipv4,omitempty"`
+	IPv6         string    `json:"ipv6,omitempty"`
+	ListenFamily string    `json:"listen_family,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // PreferredSSHTarget returns the preferred root@<host> SSH target for this instance
 // (IPv6 first when available, falling back to IPv4).
 func (m ManagedInstance) PreferredSSHTarget() string {
+	return m.PreferredSSHTargetForFamily("")
+}
+
+// PreferredSSHTargetForFamily returns the preferred root@<host> SSH target for this instance,
+// preferring IPv4 first when remoteFamily is "ipv4", and IPv6 first otherwise.
+func (m ManagedInstance) PreferredSSHTargetForFamily(remoteFamily string) string {
+	if strings.EqualFold(strings.TrimSpace(remoteFamily), "ipv4") {
+		if v4 := strings.TrimSpace(m.IPv4); v4 != "" {
+			return "root@" + v4
+		}
+		if v6 := strings.TrimSpace(m.IPv6); v6 != "" {
+			return "root@" + v6
+		}
+		return ""
+	}
 	if v6 := strings.TrimSpace(m.IPv6); v6 != "" {
 		return "root@" + v6
 	}
@@ -89,7 +104,7 @@ func (s *StateStore) Load() (*RuntimeState, error) {
 
 // Update acquires an exclusive flock, loads RuntimeState, invokes fn, and writes atomically.
 func (s *StateStore) Update(fn func(*RuntimeState) error) error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return fmt.Errorf("create relay state dir: %w", err)
 	}
 	lockFile, err := os.OpenFile(s.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
@@ -186,7 +201,15 @@ func ActiveRelayName(cfg *config.Config, st *RuntimeState) string {
 // honoring listen_family ("ipv6" prefers IPv6; "ipv4"/"dual" prefer IPv4).
 func EffectiveEndpoint(cfg *config.Config, st *RuntimeState, name string) string {
 	preferV6 := false
-	if cfg != nil {
+	if st != nil {
+		if inst, ok := st.Instances[name]; ok && strings.TrimSpace(inst.ListenFamily) != "" {
+			preferV6 = strings.EqualFold(strings.TrimSpace(inst.ListenFamily), "ipv6")
+		} else if cfg != nil {
+			if r, ok := cfg.Relays[name]; ok && r.EffectiveListenFamily() == "ipv6" {
+				preferV6 = true
+			}
+		}
+	} else if cfg != nil {
 		if r, ok := cfg.Relays[name]; ok && r.EffectiveListenFamily() == "ipv6" {
 			preferV6 = true
 		}
@@ -263,7 +286,12 @@ func EffectiveIPs(cfg *config.Config, st *RuntimeState, name string) (ipv4, ipv6
 func EffectiveDDNSAddrs(cfg *config.Config, st *RuntimeState, name string) (ipv4, ipv6 string, ok bool) {
 	v4, v6 := EffectiveIPs(cfg, st, name)
 	var lf string
-	if cfg != nil {
+	if st != nil {
+		if inst, exists := st.Instances[name]; exists && strings.TrimSpace(inst.ListenFamily) != "" {
+			lf = strings.ToLower(strings.TrimSpace(inst.ListenFamily))
+		}
+	}
+	if lf == "" && cfg != nil {
 		if r, exists := cfg.Relays[name]; exists {
 			lf = r.EffectiveListenFamily()
 		}
@@ -281,11 +309,17 @@ func EffectiveDDNSAddrs(cfg *config.Config, st *RuntimeState, name string) (ipv4
 }
 
 // EffectiveSSHTarget returns the SSH target for relay name: live ManagedInstance
-// preferred SSH target (IPv6 first, then IPv4) if running, else config ssh, else root@<endpoint>.
+// preferred SSH target (matching remote_family when known) if running, else config ssh, else root@<endpoint>.
 func EffectiveSSHTarget(cfg *config.Config, st *RuntimeState, name string) string {
+	var remoteFam string
+	if cfg != nil {
+		if r, ok := cfg.Relays[name]; ok {
+			remoteFam = r.EffectiveRemoteFamily(cfg.Server.EffectiveEndpointFamily())
+		}
+	}
 	if st != nil {
 		if inst, ok := st.Instances[name]; ok {
-			if target := inst.PreferredSSHTarget(); target != "" {
+			if target := inst.PreferredSSHTargetForFamily(remoteFam); target != "" {
 				return target
 			}
 		}

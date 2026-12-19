@@ -123,7 +123,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 				}
 				relaySt, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
 				if err != nil {
-					return err
+					return wrapPermHint(err)
 				}
 				relayTargets, err := relay.ResolveDDNSTargets(cfg, relaySt)
 				if err != nil {
@@ -145,7 +145,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 					fmt.Fprintf(app.Stdout, "dry-run: would update %s (%s) via %s\n",
 						strings.Join(cfg.DDNS.Domains, ","), cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.Provider)
 				}
-				if len(relayTargets) == 0 && relayOnly {
+				if len(relayTargets) == 0 && (relayOnly || len(cfg.DDNS.Domains) == 0) {
 					fmt.Fprintln(app.Stdout, "dry-run: no relay DDNS targets configured")
 				}
 				for _, rt := range relayTargets {
@@ -186,6 +186,8 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 			}
 			if len(cfg.DDNS.Domains) > 0 {
 				fmt.Fprintf(app.Stdout, "ok (updated=%v, ipv4=%q, ipv6=%q): %s\n", out.Updated, out.Addresses.IPv4, out.Addresses.IPv6, out.Message)
+			} else if len(out.Relays) == 0 {
+				fmt.Fprintln(app.Stdout, "no relay DDNS targets configured")
 			}
 			for _, r := range out.Relays {
 				fmt.Fprintf(app.Stdout, "relay %s (%s -> %s): updated=%v %s\n",
@@ -228,6 +230,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 
 			relayStatePath := cfg.ResolveRelayStatePath()
 			relaySt, relayStErr := relay.NewStateStore(relayStatePath).Load()
+			relayStErr = wrapPermHint(relayStErr)
 			var (
 				relayTargets    []relay.DDNSTarget
 				relayTargetsErr error
@@ -267,14 +270,14 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			if app.JSONOutput {
 				return app.writeJSON(status)
 			}
-			fmt.Fprintf(app.Stdout, "config_file:   %s\n", cfgPath)
-			fmt.Fprintf(app.Stdout, "enabled:       %v\n", cfg.DDNS.Enabled)
-			fmt.Fprintf(app.Stdout, "provider:      %s\n", cfg.DDNS.Provider)
+			fmt.Fprintf(app.Stdout, "config_file:     %s\n", cfgPath)
+			fmt.Fprintf(app.Stdout, "enabled:         %v\n", cfg.DDNS.Enabled)
+			fmt.Fprintf(app.Stdout, "provider:        %s\n", cfg.DDNS.Provider)
 			if hasHost {
-				fmt.Fprintf(app.Stdout, "domains:       %s\n", strings.Join(cfg.DDNS.Domains, ", "))
+				fmt.Fprintf(app.Stdout, "domains:         %s\n", strings.Join(cfg.DDNS.Domains, ", "))
 			}
 			if len(cfg.DDNS.RelayDomains) > 0 {
-				fmt.Fprintf(app.Stdout, "relay_domains: %s (active=%s, default=%s)\n",
+				fmt.Fprintf(app.Stdout, "relay_domains:   %s (active=%s, default=%s)\n",
 					strings.Join(cfg.DDNS.RelayDomains, ", "),
 					relay.ActiveRelayName(cfg, relaySt),
 					defaultRelay,
@@ -283,27 +286,27 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			if hasHost {
 				fmt.Fprintf(app.Stdout, "endpoint_family: %s (prefer_stable_ipv6=%v)\n", cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.PreferStable())
 				if cfg.DDNS.Interface != "" {
-					fmt.Fprintf(app.Stdout, "interface:     %s\n", cfg.DDNS.Interface)
+					fmt.Fprintf(app.Stdout, "interface:       %s\n", cfg.DDNS.Interface)
 				}
 			}
-			fmt.Fprintf(app.Stdout, "token_source:  %s\n", tokens.SourceDescription())
+			fmt.Fprintf(app.Stdout, "token_source:    %s\n", tokens.SourceDescription())
 			if hasHost {
 				if addrErr != nil {
-					fmt.Fprintf(app.Stdout, "detected_ip:   error: %v\n", addrErr)
+					fmt.Fprintf(app.Stdout, "detected_ip:     error: %v\n", addrErr)
 				} else {
 					if hostAddrSet.IPv4 != "" {
-						fmt.Fprintf(app.Stdout, "detected_ipv4: %s\n", hostAddrSet.IPv4)
+						fmt.Fprintf(app.Stdout, "detected_ipv4:   %s\n", hostAddrSet.IPv4)
 					}
 					if hostAddrSet.IPv6 != "" {
-						fmt.Fprintf(app.Stdout, "detected_ipv6: %s\n", hostAddrSet.IPv6)
+						fmt.Fprintf(app.Stdout, "detected_ipv6:   %s\n", hostAddrSet.IPv6)
 					}
 				}
 			}
 			if relayTargetsErr != nil {
-				fmt.Fprintf(app.Stdout, "relay_ddns:    error: %v\n", relayTargetsErr)
+				fmt.Fprintf(app.Stdout, "relay_ddns:      error: %v\n", relayTargetsErr)
 			} else {
 				for _, rt := range relayTargets {
-					fmt.Fprintf(app.Stdout, "relay_ddns:    %s -> %s (relay=%s)\n",
+					fmt.Fprintf(app.Stdout, "relay_ddns:      %s -> %s (relay=%s)\n",
 						strings.Join(rt.Domains, ", "), relay.FormatDDNSAddrs(rt.IPv4, rt.IPv6), rt.RelayName)
 				}
 			}

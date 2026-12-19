@@ -195,6 +195,14 @@ func TestSetupDryRunAndDoctor(t *testing.T) {
 	cfg.DDNS.Domains = []string{"myhost"}
 	cfg.DDNS.Token.Env = "DOCTOR_TEST_TOK"
 	t.Setenv("DOCTOR_TEST_TOK", "secret")
+	t.Setenv("DOCTOR_RELAY_TOK", "relay-secret")
+	cfg.Relays = map[string]config.RelayConfig{
+		"upcloud": {
+			Provider: "upcloud",
+			Zone:     "se-sto1",
+			Token:    config.TokenConfig{Env: "DOCTOR_RELAY_TOK"},
+		},
+	}
 
 	procV4 := filepath.Join(tmp, "ip_forward")
 	if err := os.WriteFile(procV4, []byte("1\n"), 0o644); err != nil {
@@ -221,7 +229,16 @@ func TestSetupDryRunAndDoctor(t *testing.T) {
 	checks := Doctor(context.Background(), runner, insp, mockSelector{set: netwatch.AddressSet{IPv6: "2001:db8::1"}}, &cfg, store, DoctorOptions{
 		ProcIPForwardV4: procV4,
 	})
-	if len(checks) < 7 {
-		t.Fatalf("expected >=7 doctor checks, got %d", len(checks))
+	if len(checks) < 8 {
+		t.Fatalf("expected >=8 doctor checks, got %d", len(checks))
+	}
+	foundRelayTok := false
+	for _, c := range checks {
+		if c.Name == "relay-token:upcloud" && c.Status == "pass" {
+			foundRelayTok = true
+		}
+	}
+	if !foundRelayTok {
+		t.Fatalf("expected passing relay-token:upcloud check in %+v", checks)
 	}
 }

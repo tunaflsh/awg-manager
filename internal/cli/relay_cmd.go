@@ -77,7 +77,7 @@ func newRelayLsCmd(app *App) *cobra.Command {
 			}
 			st, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 			activeName := relay.ActiveRelayName(cfg, st)
 			serverEF := cfg.Server.EffectiveEndpointFamily()
@@ -185,7 +185,7 @@ func newRelaySetupCmd(app *App) *cobra.Command {
 			}
 			relaySt, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 			var name string
 			if len(args) == 1 {
@@ -267,7 +267,7 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 			}
 			relaySt, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 			var name string
 			if len(args) == 1 {
@@ -324,9 +324,9 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 			if !res.HasDrift {
 				fmt.Fprintln(app.Stdout, "\nNo drift detected.")
 			} else {
-				reconcileCmd := "awg-manager relay setup " + name
+				reconcileCmd := "sudo awg-manager relay setup " + name
 				if name == "" {
-					reconcileCmd = "awg-manager relay setup --ssh " + res.SSHTarget
+					reconcileCmd = "sudo awg-manager relay setup --ssh " + res.SSHTarget
 				}
 				fmt.Fprintf(app.Stdout, "\nDrift detected — run `%s` to reconcile.\n", reconcileCmd)
 			}
@@ -442,7 +442,7 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				Provider:             app.RelayProvider,
 			})
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 
 			var ddnsOutcomes []ddns.RelayOutcome
@@ -479,7 +479,7 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				}
 				ddnsOutcomes, err = publishRelayDDNSNow(cmd.Context(), app, effectiveCfg)
 				if err != nil {
-					return fmt.Errorf("relay rotated to %s (%s), but DDNS publish failed (run `awg-manager ddns once --relay-only` to retry): %w",
+					return fmt.Errorf("relay rotated to %s (%s), but DDNS publish failed (run `sudo awg-manager ddns once --relay-only` to retry): %w",
 						name, res.ActiveEndpoint, err)
 				}
 			}
@@ -551,11 +551,11 @@ func newRelayUseCmd(app *App) *cobra.Command {
 			store := relay.NewStateStore(cfg.ResolveRelayStatePath())
 			st, err := store.Load()
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 			ep := relay.EffectiveEndpoint(cfg, st, name)
 			if ep == "" {
-				return fmt.Errorf("relay %q has no running instance or static endpoint (run `awg-manager relay rotate %s` first)", name, name)
+				return fmt.Errorf("relay %q has no running instance or static endpoint (run `sudo awg-manager relay rotate %s` first)", name, name)
 			}
 
 			if app.DryRun {
@@ -593,7 +593,7 @@ func newRelayUseCmd(app *App) *cobra.Command {
 				s.ActiveRelay = name
 				return nil
 			}); err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 
 			var ddnsOutcomes []ddns.RelayOutcome
@@ -651,7 +651,20 @@ func newRelayDownCmd(app *App) *cobra.Command {
 
 			runner := app.Runner
 			if !app.DryRun {
-				if rCfg, ok := cfg.Relays[name]; ok {
+				rCfg, ok := cfg.Relays[name]
+				if !ok {
+					st, loadErr := store.Load()
+					if loadErr != nil {
+						return wrapPermHint(loadErr)
+					}
+					if inst, hasInst := st.Instances[name]; hasInst && inst.Name != "" {
+						rCfg, ok = cfg.Relays[inst.Name]
+					}
+					if !ok && strings.HasSuffix(name, "-failed") {
+						rCfg, ok = cfg.Relays[strings.TrimSuffix(name, "-failed")]
+					}
+				}
+				if ok {
 					runner, err = runnerForRelay(cmd.Context(), app, rCfg)
 					if err != nil {
 						return err
@@ -668,7 +681,7 @@ func newRelayDownCmd(app *App) *cobra.Command {
 				Provider:      app.RelayProvider,
 			})
 			if err != nil {
-				return err
+				return wrapPermHint(err)
 			}
 
 			if res.DryRun {
@@ -797,6 +810,9 @@ func resolveRelayOptions(
 	}).Validate()
 	if err != nil {
 		return relay.Options{}, relay.TargetOptions{}, err
+	}
+	if (serverEF == "ipv4" || serverEF == "ipv6") && relayOpts.RemoteFamily != serverEF {
+		return relay.Options{}, relay.TargetOptions{}, fmt.Errorf("remote_family %q is incompatible with server.endpoint_family %q", relayOpts.RemoteFamily, serverEF)
 	}
 
 	target := strings.TrimSpace(sshTarget)

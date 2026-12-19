@@ -74,7 +74,7 @@ func renderServer(cfg *config.Config, st *state.State, params obfuscation.Params
 // using endpointOverride ("host:port") when non-empty or server.endpoint:listen_port otherwise.
 func RenderClientConfig(cfg *config.Config, st *state.State, peer state.Peer, params obfuscation.Params, endpointOverride string) (string, error) {
 	if st.Server.PublicKey == "" {
-		return "", fmt.Errorf("server public key is missing (run `awg-manager sync` first)")
+		return "", fmt.Errorf("server public key is missing (run `sudo awg-manager sync` first)")
 	}
 	if peer.PrivateKey == "" {
 		return "", fmt.Errorf("peer %s private key is missing", peer.Name)

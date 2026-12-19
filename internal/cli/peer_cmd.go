@@ -557,7 +557,7 @@ func resolveClientEndpoint(cfg *config.Config, relayName, endpointOverride strin
 	if relayName != "" {
 		relaySt, err := relay.NewStateStore(cfg.ResolveRelayStatePath()).Load()
 		if err != nil {
-			return "", err
+			return "", wrapPermHint(err)
 		}
 		if relayName == "ddns" {
 			if len(cfg.DDNS.RelayDomains) == 0 {
@@ -582,7 +582,7 @@ func resolveClientEndpoint(cfg *config.Config, relayName, endpointOverride strin
 		if targetName == "active" {
 			targetName = relay.ActiveRelayName(cfg, relaySt)
 			if targetName == "" {
-				return "", fmt.Errorf("--relay active: no active relay selected (run `awg-manager relay use <name>` / `relay rotate <name>`, or set ddns.relay_default)")
+				return "", fmt.Errorf("--relay active: no active relay selected (run `sudo awg-manager relay use <name>` / `relay rotate <name>`, or set ddns.relay_default)")
 			}
 		}
 		if r, ok := cfg.Relays[targetName]; ok {

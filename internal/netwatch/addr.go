@@ -215,7 +215,7 @@ func SelectFromList(addrs []AddrInfo, family, ifaceName string, preferStableIPv6
 			return set, fmt.Errorf("no global IPv4 or IPv6 address found")
 		}
 	default:
-		return set, fmt.Errorf("unsupported ip_family %q", family)
+		return set, fmt.Errorf("unsupported address family %q", family)
 	}
 	return set, nil
 }

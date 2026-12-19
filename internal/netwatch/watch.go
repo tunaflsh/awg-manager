@@ -29,7 +29,7 @@ func (NetlinkWatcher) Watch(ctx context.Context, family string, debounce time.Du
 	case "dual":
 		groups = unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR
 	default:
-		return nil, fmt.Errorf("unsupported ip_family %q", family)
+		return nil, fmt.Errorf("unsupported address family %q", family)
 	}
 	if debounce <= 0 {
 		debounce = 500 * time.Millisecond

@@ -207,12 +207,12 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 	rollbackNew := func(cause error) error {
 		if opts.KeepFailed {
 			key := recordFailed()
-			return fmt.Errorf("%w (kept failed server %s in relay state as %q; run `awg-manager relay down %s` to delete it)", cause, newInst.ServerID, key, key)
+			return fmt.Errorf("%w (kept failed server %s in relay state as %q; run `sudo awg-manager relay down %s` to delete it)", cause, newInst.ServerID, key, key)
 		}
 		logf(opts.Log, "==> Rolling back failed VM %s to avoid idle charges...", newInst.ServerID)
 		if delErr := provider.DeleteServer(ctx, runner, newInst.ServerID); delErr != nil {
 			key := recordFailed()
-			return fmt.Errorf("%w (rollback delete of %s ALSO failed: %v; run `awg-manager relay down %s`)", cause, newInst.ServerID, delErr, key)
+			return fmt.Errorf("%w (rollback delete of %s ALSO failed: %v; run `sudo awg-manager relay down %s`)", cause, newInst.ServerID, delErr, key)
 		}
 		return cause
 	}
@@ -246,8 +246,10 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 		}
 	}
 
+	newInst.ListenFamily = validatedRelay.ListenFamily
+
 	target := TargetOptions{
-		SSHTarget:        newInst.PreferredSSHTarget(),
+		SSHTarget:        newInst.PreferredSSHTargetForFamily(validatedRelay.RemoteFamily),
 		SSHIdentity:      sshIdentity,
 		SSHPort:          validatedRelay.SSHPort,
 		AcceptNewHostKey: true,

@@ -355,7 +355,7 @@ func (c *Config) ResolveRelayEndpoint(name string, portOverride int) (string, er
 		ep = strings.TrimSpace(r.EndpointIPv6)
 	}
 	if ep == "" {
-		return "", fmt.Errorf("relay %q has no static endpoint configured (spin it up with `awg-manager relay rotate %s` first)", name, name)
+		return "", fmt.Errorf("relay %q has no static endpoint configured (spin it up with `sudo awg-manager relay rotate %s` first)", name, name)
 	}
 	port := portOverride
 	if port == 0 {
@@ -941,13 +941,13 @@ token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
 # ports = [51820, 443]               # Outer UDP port(s) forwarded to [server].endpoint:listen_port (omit to reuse listen_port)
 # listen_family = "ipv4"             # Client-facing family: "ipv4" (default), "ipv6", or "dual"
 # remote_family = "ipv4"             # Upstream family (inherits server.endpoint_family; optional override when dual)
-# ssh = "root@2001:db8::1"           # Optional SSH target for awg-manager relay setup/diff vps1
+# ssh = "root@2001:db8::1"           # Optional SSH target for sudo awg-manager relay setup/diff vps1
 # ssh_port = 22
 # ssh_identity = ""                  # Optional SSH private key path (-i)
 # udp_timeout = 180
 # ddns_domains = []                  # Optional per-relay DuckDNS subdomain(s)
 #
-# Optional on-demand hourly cloud backup relay (rotated via awg-manager relay rotate upcloud):
+# Optional on-demand hourly cloud backup relay (rotated via sudo awg-manager relay rotate upcloud):
 # [relays.upcloud]
 # provider = "upcloud"               # Uses upctl CLI to create/modify/delete ephemeral VMs
 # zone = "se-sto1"                   # Default zone (overridable via --zone)

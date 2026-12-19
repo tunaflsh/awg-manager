@@ -555,4 +555,33 @@ func TestTokenResolverSystemdCredsDecryptFallback(t *testing.T) {
 	if _, err := rMissing.Resolve(context.Background()); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected missing credential error, got %v", err)
 	}
+
+	// When CREDENTIALS_DIRECTORY is set but lacks a custom credential name, fall back to credstoreDirs.
+	emptyCredsDir := t.TempDir()
+	t.Setenv("CREDENTIALS_DIRECTORY", emptyCredsDir)
+	tok, err = r.Resolve(context.Background())
+	if err != nil || tok != "decrypted-tok" {
+		t.Fatalf("expected CREDENTIALS_DIRECTORY ENOENT fallback to succeed, got (%q, %v)", tok, err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+
+	// Permission denied on credstore dir is surfaced instead of misreported as "not found".
+	if os.Geteuid() != 0 {
+		lockedDir := filepath.Join(tmp, "locked")
+		if err := os.MkdirAll(lockedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedDir, credName), []byte("enc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+		rPerm := NewTokenResolver(config.TokenConfig{Credential: credName}, runner, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		rPerm.credstoreDirs = []string{lockedDir}
+		if _, err := rPerm.Resolve(context.Background()); err == nil || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission on locked credstore dir, got %v", err)
+		}
+	}
 }

@@ -708,4 +708,49 @@ env = "TEST_UC_TOK_SRC"
 	if len(runner.gotEnv) != 1 || runner.gotEnv[0] != "UPCLOUD_TOKEN=uc-secret-value" {
 		t.Fatalf("expected UPCLOUD_TOKEN=uc-secret-value injected, got %v", runner.gotEnv)
 	}
+
+	// CLI --remote-family override incompatible with server.endpoint_family must fail.
+	cmd2 := NewRootCmd(&App{
+		Stdout:    &stdout,
+		Stderr:    &stderr,
+		Runner:    runner,
+		Inspector: cliFakeInspector{},
+		Selector:  cliFakeSelector{},
+		Watcher:   cliFakeWatcher{},
+	})
+	cmd2.SetArgs([]string{"relay", "setup", "--ssh", "root@2001:db8::1", "--remote-family", "ipv4", "--dry-run", "--config", cfgPath})
+	if err := cmd2.ExecuteContext(context.Background()); err == nil || !strings.Contains(err.Error(), "incompatible with server.endpoint_family") {
+		t.Fatalf("expected incompatible --remote-family error, got %v", err)
+	}
+
+	// relay down <name>-failed still resolves provider token from parent relay config.
+	store := relay.NewStateStore(relayStatePath)
+	if err := store.Update(func(s *relay.RuntimeState) error {
+		s.Instances["upcloud-failed"] = relay.ManagedInstance{
+			Name:     "upcloud",
+			Provider: "upcloud",
+			ServerID: "uc-fail-1",
+			IPv4:     "198.51.100.88",
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runner.gotEnv = nil
+	cmd3 := NewRootCmd(&App{
+		Stdout:        &stdout,
+		Stderr:        &stderr,
+		Runner:        runner,
+		Inspector:     cliFakeInspector{},
+		Selector:      cliFakeSelector{},
+		Watcher:       cliFakeWatcher{},
+		RelayProvider: cloudProv,
+	})
+	cmd3.SetArgs([]string{"relay", "down", "upcloud-failed", "--config", cfgPath})
+	if err := cmd3.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("relay down upcloud-failed failed: %v", err)
+	}
+	if len(runner.gotEnv) != 1 || runner.gotEnv[0] != "UPCLOUD_TOKEN=uc-secret-value" {
+		t.Fatalf("expected UPCLOUD_TOKEN injected for upcloud-failed down, got %v", runner.gotEnv)
+	}
 }

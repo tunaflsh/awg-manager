@@ -27,7 +27,7 @@ sudo systemctl daemon-reload
 
 ```bash
 # 1. Create /etc/awg-manager/config.toml with a fresh obfuscation seed
-sudo awg-manager init --endpoint vpn.example.org
+sudo awg-manager init --endpoint vpn.example.org --endpoint-family ipv4
 sudo $EDITOR /etc/awg-manager/config.toml
 
 # 2. Preview and apply runtime host setup (IPv6 token, firewalld, awg0 config)
@@ -100,6 +100,7 @@ ports = [51820, 443]
 listen_family = "ipv4"             # optional, default: "ipv4"
 # remote_family = "ipv6"           # optional; inherits server.endpoint_family
 ssh = "root@2001:db8::1"
+ssh_identity = "/var/lib/awg-manager/relay_ed25519"
 
 [relays.upcloud]
 provider = "upcloud"
@@ -117,19 +118,19 @@ Provision, inspect, rotate, and tear down relays directly from the CLI:
 
 ```bash
 # Reconcile or inspect a static relay VPS over SSH
-awg-manager relay setup vps1 --dry-run
-awg-manager relay setup vps1
-awg-manager relay diff vps1
+sudo awg-manager relay setup vps1 --dry-run
+sudo awg-manager relay setup vps1
+sudo awg-manager relay diff vps1
 
 # Spin up a fresh UpCloud VM, disable its cloud firewall, provision realm/nftables,
 # verify zero drift, update myhost-relay.duckdns.org, and destroy the previous VM
-awg-manager relay rotate upcloud --zone se-sto1
+sudo awg-manager relay rotate upcloud --zone se-sto1
 
 # Switch active relay DDNS without creating/deleting VMs
-awg-manager relay use vps1
+sudo awg-manager relay use vps1
 
 # Destroy the ephemeral UpCloud VM + disk (€0/hr idle) and fall back DDNS to vps1
-awg-manager relay down upcloud
+sudo awg-manager relay down upcloud
 
 # Export a peer config or QR pointing at the rotating relay DNS name, active relay IP, or a specific relay/port
 sudo awg-manager peer qr phone --relay ddns
@@ -142,7 +143,7 @@ sudo awg-manager peer conf phone --relay vps1 --port 443
 ```text
 awg-manager [-c/--config PATH] [--dry-run] [--json] <command>
 
-  init                  Create a starter config.toml
+  init                  Create a starter config.toml (--endpoint, --endpoint-family, --ddns-domain)
   setup                 Reconcile IPv6 token, firewalld rules, and awg interface config
   doctor                Check host, forwarding, interface, firewall, and DDNS health
   sync                  Render interface config and hot-sync or restart

@@ -962,3 +962,45 @@ func TestRotateStaticAndIPv6DualAndMissingFamilyRollback(t *testing.T) {
 		t.Fatalf("expected bad-no-v6 rolled back, got %v", provMissingV6.deleted)
 	}
 }
+
+func TestPreferredSSHTargetForFamilyAndPersistedListenFamily(t *testing.T) {
+	inst := ManagedInstance{
+		Name:         "upcloud",
+		Provider:     "upcloud",
+		ServerID:     "dual-ssh-1",
+		IPv4:         "198.51.100.10",
+		IPv6:         "2001:db8::10",
+		ListenFamily: "ipv6",
+	}
+	if got := inst.PreferredSSHTargetForFamily("ipv4"); got != "root@198.51.100.10" {
+		t.Fatalf("PreferredSSHTargetForFamily(ipv4) = %q, want root@198.51.100.10", got)
+	}
+	if got := inst.PreferredSSHTargetForFamily("ipv6"); got != "root@2001:db8::10" {
+		t.Fatalf("PreferredSSHTargetForFamily(ipv6) = %q, want root@2001:db8::10", got)
+	}
+	if got := inst.PreferredSSHTargetForFamily("dual"); got != "root@2001:db8::10" {
+		t.Fatalf("PreferredSSHTargetForFamily(dual) = %q, want root@2001:db8::10", got)
+	}
+
+	// Persisted ManagedInstance.ListenFamily overrides config.toml for EffectiveDDNSAddrs & EffectiveEndpoint.
+	cfg := &config.Config{
+		Server: config.ServerConfig{Endpoint: "vpn.example.org", EndpointFamily: "ipv4", ListenPort: 51820},
+		Relays: map[string]config.RelayConfig{
+			"upcloud": {Provider: "upcloud", ListenFamily: "ipv4"},
+		},
+	}
+	st := &RuntimeState{
+		ActiveRelay: "upcloud",
+		Instances:   map[string]ManagedInstance{"upcloud": inst},
+	}
+	v4, v6, ok := EffectiveDDNSAddrs(cfg, st, "upcloud")
+	if !ok || v4 != "" || v6 != "2001:db8::10" {
+		t.Fatalf("EffectiveDDNSAddrs with persisted listen_family=ipv6 = (%q, %q, %v)", v4, v6, ok)
+	}
+	if ep := EffectiveEndpoint(cfg, st, "upcloud"); ep != "2001:db8::10" {
+		t.Fatalf("EffectiveEndpoint with persisted listen_family=ipv6 = %q, want 2001:db8::10", ep)
+	}
+	if sshTarget := EffectiveSSHTarget(cfg, st, "upcloud"); sshTarget != "root@198.51.100.10" {
+		t.Fatalf("EffectiveSSHTarget with endpoint_family=ipv4 = %q, want root@198.51.100.10", sshTarget)
+	}
+}

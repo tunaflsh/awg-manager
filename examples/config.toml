@@ -83,13 +83,13 @@ token = ""                          # e.g. "::a1b2:c3d4:e5f6:7890"
 # ports = [51820, 443]              # Outer UDP port(s) forwarded to [server].endpoint:listen_port (omit to reuse listen_port)
 # listen_family = "ipv4"            # Client-facing IP family: "ipv4" (default), "ipv6", or "dual"
 # remote_family = "ipv4"            # Upstream IP family (inherits server.endpoint_family; optional override when dual)
-# ssh = "root@2001:db8::1"          # Optional SSH target for `awg-manager relay setup/diff vps1`
+# ssh = "root@2001:db8::1"          # Optional SSH target for `sudo awg-manager relay setup/diff vps1`
 # ssh_port = 22                     # SSH TCP port kept open in VPS nftables (default: 22)
 # ssh_identity = ""                 # Optional SSH private key path (-i)
 # udp_timeout = 180                 # realm UDP NAT idle timeout in seconds (default: 180)
 # ddns_domains = []                 # Optional per-relay DuckDNS subdomain(s) (A, AAAA, or both per listen_family)
 #
-# Optional on-demand hourly cloud backup relay (rotated via `awg-manager relay rotate upcloud`):
+# Optional on-demand hourly cloud backup relay (rotated via `sudo awg-manager relay rotate upcloud`):
 # [relays.upcloud]
 # provider = "upcloud"              # Uses `upctl` CLI to create/modify/delete ephemeral VMs
 # zone = "se-sto1"                  # Default zone (overridable via --zone fi-hel1, pl-waw1, de-fra1, ...)
