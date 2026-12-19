@@ -31,6 +31,8 @@ install: build
 	install -Dm644 sysctl.d/30-awg-manager.conf $(DESTDIR)$(PREFIX)/lib/sysctl.d/30-awg-manager.conf
 	install -Dm644 tmpfiles.d/awg-manager.conf $(DESTDIR)$(PREFIX)/lib/tmpfiles.d/awg-manager.conf
 	install -Dm644 firewalld/services/awg-manager.xml $(DESTDIR)$(PREFIX)/lib/firewalld/services/awg-manager.xml
+	install -Dm644 firewalld/zones/awg-manager.xml $(DESTDIR)$(PREFIX)/lib/firewalld/zones/awg-manager.xml
+	install -Dm644 firewalld/policies/awg-manager-forward.xml $(DESTDIR)$(PREFIX)/lib/firewalld/policies/awg-manager-forward.xml
 	sed 's|/usr/bin/awg-manager|$(PREFIX)/bin/awg-manager|g' systemd/system/awg-manager-ddns.service \
 		| install -Dm644 /dev/stdin $(DESTDIR)$(PREFIX)/lib/systemd/system/awg-manager-ddns.service
 

@@ -4,7 +4,7 @@ CLI and dynamic DNS daemon for running an [AmneziaWG](https://docs.amnezia.org/d
 
 - Manages server keys, peers, obfuscation parameters (`S1`/`S2`/`H1`–`H4`, optional `S3`/`S4`/`I1`–`I5`), and live `awg syncconf` updates.
 - Exports client configs and terminal/PNG QR codes (direct or via an external UDP relay).
-- Includes a Netlink-driven DuckDNS daemon, runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync), and direct SSH provisioning/diffing/rotation for `realm` UDP relay VPSes (IPv4, IPv6, or dual-stack on either side).
+- Includes a Netlink-driven DuckDNS daemon, runtime host setup (isolated `awg-manager` `firewalld` zone and `awg-manager-forward` policy with LAN/link-local peer isolation and PMTU MSS clamping, NetworkManager IPv6 token, `awg0` sync), and direct SSH provisioning/diffing/rotation for `realm` UDP relay VPSes (IPv4, IPv6, or dual-stack on either side).
 
 ## Requirements
 
@@ -30,7 +30,7 @@ sudo systemctl daemon-reload
 sudo awg-manager init --endpoint vpn.example.org --endpoint-family ipv4
 sudo $EDITOR /etc/awg-manager/config.toml
 
-# 2. Preview and apply runtime host setup (IPv6 token, firewalld, awg0 config)
+# 2. Preview and apply runtime host setup (IPv6 token, isolated firewalld zone/policy, awg0 config)
 sudo awg-manager setup --dry-run
 sudo awg-manager setup
 sudo systemctl enable --now awg-quick@awg0

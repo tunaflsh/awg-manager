@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<zone target="default">
+  <short>AmneziaWG VPN</short>
+  <description>Dedicated zone for the AmneziaWG tunnel interface managed by awg-manager.</description>
+  <interface name="awg0"/>
+</zone>

@@ -69,7 +69,7 @@ retry_interval = "30s"
 
 [host]
 firewall = "firewalld"              # "firewalld" or "none"
-firewall_zone = "home"              # firewalld zone to enable the awg-manager service, masquerade, and attach interface
+firewall_zone = "home"              # Host zone allowing inbound awg-manager service (tunnel interface uses isolated awg-manager zone + awg-manager-forward policy)
 
 [host.ipv6_token]
 enabled = false                     # Optionally configure a static IPv6 interface ID via NetworkManager

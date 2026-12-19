@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policy target="ACCEPT">
+  <short>AmneziaWG VPN forwarding</short>
+  <description>Forwards and masquerades internet traffic from the awg-manager zone while isolating private LAN and link-local subnets.</description>
+  <ingress-zone name="awg-manager"/>
+  <egress-zone name="ANY"/>
+  <masquerade/>
+  <rule>
+    <tcp-mss-clamp value="pmtu"/>
+  </rule>
+  <rule family="ipv4">
+    <destination address="10.0.0.0/8"/>
+    <reject/>
+  </rule>
+  <rule family="ipv4">
+    <destination address="100.64.0.0/10"/>
+    <reject/>
+  </rule>
+  <rule family="ipv4">
+    <destination address="169.254.0.0/16"/>
+    <reject/>
+  </rule>
+  <rule family="ipv4">
+    <destination address="172.16.0.0/12"/>
+    <reject/>
+  </rule>
+  <rule family="ipv4">
+    <destination address="192.168.0.0/16"/>
+    <reject/>
+  </rule>
+  <rule family="ipv6">
+    <destination address="fc00::/7"/>
+    <reject/>
+  </rule>
+  <rule family="ipv6">
+    <destination address="fe80::/10"/>
+    <reject/>
+  </rule>
+</policy>

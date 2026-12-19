@@ -60,23 +60,31 @@ type mockSelector struct {
 
 func (m mockSelector) Select(string, string, bool) (netwatch.AddressSet, error) { return m.set, nil }
 
-func TestApplyFirewallNamedServiceAndPortUpdate(t *testing.T) {
+func TestApplyFirewallNamedServiceZoneAndPolicy(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.ListenPort = 51999
 	cfg.Server.Interface = "awg1"
 	cfg.Host.FirewallZone = "public"
 
-	// Packaged service exists with default 51820/udp; listen_port is 51999 -> should replace stale port on service and attach service to zone.
+	// 1. Packaged service/zone/policy exist: custom listen_port=51999, legacy awg1 in public,
+	// stale awg0 in awg-manager, wrong policy target and missing rules.
 	r1 := &mockRunner{
 		handler: func(name string, args []string) ([]byte, error) {
 			joined := strings.Join(args, " ")
-			if name == "firewall-cmd" {
-				if strings.Contains(joined, "--get-ports") {
-					return []byte("51820/udp\n"), nil
-				}
-				if strings.Contains(joined, "--query-") {
-					return nil, errors.New("no")
-				}
+			if name != "firewall-cmd" {
+				return nil, nil
+			}
+			switch {
+			case strings.Contains(joined, "--get-ports"):
+				return []byte("51820/udp\n"), nil
+			case strings.Contains(joined, "--zone=awg-manager --list-interfaces"):
+				return []byte("awg0\n"), nil
+			case strings.Contains(joined, "--zone=public --query-interface=awg1"):
+				return nil, nil // legacy interface still in host zone
+			case strings.Contains(joined, "--policy=awg-manager-forward --get-target"):
+				return []byte("default\n"), nil
+			case strings.Contains(joined, "--query-"):
+				return nil, errors.New("no")
 			}
 			return nil, nil
 		},
@@ -89,27 +97,53 @@ func TestApplyFirewallNamedServiceAndPortUpdate(t *testing.T) {
 		t.Fatalf("status = %s, want changed", out.Status)
 	}
 	joined := strings.Join(r1.calls, "\n")
-	for _, want := range []string{
+	wantCalls := []string{
 		"--service=awg-manager --remove-port=51820/udp",
 		"--service=awg-manager --add-port=51999/udp",
 		"--zone=public --add-service=awg-manager",
-		"--zone=public --add-masquerade",
-		"--zone=public --add-interface=awg1",
+		"--zone=public --remove-interface=awg1",
+		"--zone=awg-manager --change-interface=awg1",
+		"--zone=awg-manager --remove-interface=awg0",
+		"--policy=awg-manager-forward --set-target=ACCEPT",
+		"--policy=awg-manager-forward --add-ingress-zone=awg-manager",
+		"--policy=awg-manager-forward --add-egress-zone=ANY",
+		"--policy=awg-manager-forward --add-masquerade",
 		"--reload",
-	} {
+	}
+	for _, rule := range firewalldPolicyRichRules {
+		wantCalls = append(wantCalls, "--policy=awg-manager-forward --add-rich-rule="+rule)
+	}
+	for _, want := range wantCalls {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("firewalld calls missing %q:\n%s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "--zone=public --add-port=") {
-		t.Fatalf("must not add raw port directly to zone:\n%s", joined)
+	for _, forbidden := range []string{
+		"--zone=public --add-port=",
+		"--zone=public --add-masquerade",
+		"--zone=public --add-interface=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("firewalld calls must not contain %q:\n%s", forbidden, joined)
+		}
 	}
 
-	// Second run: service already has 51999/udp and all zone queries succeed -> zero mutating calls.
+	// 2. Idempotent second run: service, hostZone, awg-manager zone, and policy all match -> zero mutating calls.
 	r2 := &mockRunner{
 		handler: func(name string, args []string) ([]byte, error) {
-			if name == "firewall-cmd" && strings.Contains(strings.Join(args, " "), "--get-ports") {
+			joined := strings.Join(args, " ")
+			if name != "firewall-cmd" {
+				return nil, nil
+			}
+			switch {
+			case strings.Contains(joined, "--get-ports"):
 				return []byte("51999/udp\n"), nil
+			case strings.Contains(joined, "--zone=awg-manager --list-interfaces"):
+				return []byte("awg1\n"), nil
+			case strings.Contains(joined, "--zone=public --query-interface=awg1"):
+				return nil, errors.New("not in public")
+			case strings.Contains(joined, "--policy=awg-manager-forward --get-target"):
+				return []byte("ACCEPT\n"), nil
 			}
 			return nil, nil
 		},
@@ -119,15 +153,75 @@ func TestApplyFirewallNamedServiceAndPortUpdate(t *testing.T) {
 		t.Fatalf("second run = (%+v, %v), want ok", out2, err)
 	}
 	for _, c := range r2.calls {
-		if strings.Contains(c, "--add-") || strings.Contains(c, "--remove-") || strings.Contains(c, "--reload") {
+		if strings.Contains(c, "--add-") || strings.Contains(c, "--remove-") || strings.Contains(c, "--change-interface") || strings.Contains(c, "--set-") || strings.Contains(c, "--new-") || strings.Contains(c, "--reload") {
 			t.Fatalf("unexpected mutating call on idempotent run: %s", c)
 		}
 	}
 
-	// Doctor CheckFirewall passes when service port and zone match.
-	chk := CheckFirewall(context.Background(), r2, &cfg)
-	if chk.Status != "pass" {
+	// 3. Doctor CheckFirewall passes when everything matches.
+	if chk := CheckFirewall(context.Background(), r2, &cfg); chk.Status != "pass" {
 		t.Fatalf("CheckFirewall = %+v, want pass", chk)
+	}
+
+	// 4. Doctor CheckFirewall warns when interface is still in host zone or policy rules/target/masquerade are missing.
+	rDrift := &mockRunner{
+		handler: func(name string, args []string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			if name != "firewall-cmd" {
+				return nil, nil
+			}
+			switch {
+			case strings.Contains(joined, "--get-ports"):
+				return []byte("51999/udp\n"), nil
+			case strings.Contains(joined, "--zone=public --query-interface=awg1"):
+				return nil, nil // legacy interface still in public
+			case strings.Contains(joined, "--policy=awg-manager-forward --get-target"):
+				return []byte("default\n"), nil
+			case strings.Contains(joined, "--query-masquerade"), strings.Contains(joined, "--query-rich-rule="):
+				return nil, errors.New("missing")
+			}
+			return nil, nil
+		},
+	}
+	chkDrift := CheckFirewall(context.Background(), rDrift, &cfg)
+	if chkDrift.Status != "warn" {
+		t.Fatalf("CheckFirewall drift status = %s, want warn (%+v)", chkDrift.Status, chkDrift)
+	}
+	for _, want := range []string{"still in zone public", "target=\"default\"", "missing masquerade", "missing 8 rich rule(s)"} {
+		if !strings.Contains(chkDrift.Detail, want) {
+			t.Fatalf("CheckFirewall drift detail missing %q: %s", want, chkDrift.Detail)
+		}
+	}
+
+	// 5. Creating service, zone, and policy from scratch when none exist.
+	rFresh := &mockRunner{
+		handler: func(name string, args []string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			if name == "firewall-cmd" {
+				if strings.Contains(joined, "--info-") || strings.Contains(joined, "--query-") || strings.Contains(joined, "--get-") {
+					return nil, errors.New("missing")
+				}
+			}
+			return nil, nil
+		},
+	}
+	outFresh, err := ApplyFirewall(context.Background(), rFresh, &cfg, false)
+	if err != nil || outFresh.Status != "changed" {
+		t.Fatalf("fresh ApplyFirewall = (%+v, %v), want changed", outFresh, err)
+	}
+	freshJoined := strings.Join(rFresh.calls, "\n")
+	for _, want := range []string{
+		"--new-service=awg-manager",
+		"--new-zone=awg-manager",
+		"--new-policy=awg-manager-forward",
+		"--zone=awg-manager --change-interface=awg1",
+		"--policy=awg-manager-forward --set-target=ACCEPT",
+		"--policy=awg-manager-forward --add-masquerade",
+		"--reload",
+	} {
+		if !strings.Contains(freshJoined, want) {
+			t.Fatalf("fresh firewalld calls missing %q:\n%s", want, freshJoined)
+		}
 	}
 }
 
