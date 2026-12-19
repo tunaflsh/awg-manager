@@ -18,7 +18,7 @@ import (
 func newRelayCmd(app *App) *cobra.Command {
 	relayCmd := &cobra.Command{
 		Use:   "relay",
-		Short: "Provision, rotate, inspect, and diff external IPv4-to-IPv6 UDP relay VPSes",
+		Short: "Provision, rotate, inspect, and diff external UDP relay VPSes (IPv4/IPv6/dual-stack)",
 	}
 	relayCmd.AddCommand(
 		newRelayLsCmd(app),
@@ -32,18 +32,21 @@ func newRelayCmd(app *App) *cobra.Command {
 }
 
 type relayListRow struct {
-	Name       string   `json:"name"`
-	Active     bool     `json:"active"`
-	Provider   string   `json:"provider"`
-	Endpoint   string   `json:"endpoint,omitempty"`
-	Ports      []int    `json:"ports"`
-	SSH        string   `json:"ssh,omitempty"`
-	SSHPort    int      `json:"ssh_port"`
-	UDPTimeout int      `json:"udp_timeout"`
-	Zone       string   `json:"zone,omitempty"`
-	ServerID   string   `json:"server_id,omitempty"`
-	DDNS       []string `json:"ddns_domains,omitempty"`
-	Upstream   string   `json:"upstream"`
+	Name         string   `json:"name"`
+	Active       bool     `json:"active"`
+	Provider     string   `json:"provider"`
+	Endpoint     string   `json:"endpoint,omitempty"`
+	EndpointIPv6 string   `json:"endpoint_ipv6,omitempty"`
+	Ports        []int    `json:"ports"`
+	ListenFamily string   `json:"listen_family"`
+	RemoteFamily string   `json:"remote_family"`
+	SSH          string   `json:"ssh,omitempty"`
+	SSHPort      int      `json:"ssh_port"`
+	UDPTimeout   int      `json:"udp_timeout"`
+	Zone         string   `json:"zone,omitempty"`
+	ServerID     string   `json:"server_id,omitempty"`
+	DDNS         []string `json:"ddns_domains,omitempty"`
+	Upstream     string   `json:"upstream"`
 }
 
 func newRelayLsCmd(app *App) *cobra.Command {
@@ -62,12 +65,13 @@ func newRelayLsCmd(app *App) *cobra.Command {
 				return err
 			}
 			activeName := relay.ActiveRelayName(cfg, st)
+			serverEF := cfg.Server.EffectiveEndpointFamily()
 			upstream := net.JoinHostPort(cfg.Server.Endpoint, strconv.Itoa(cfg.Server.ListenPort))
 			names := cfg.RelayNames()
 			rows := make([]relayListRow, 0, len(names))
 			for _, name := range names {
 				r := cfg.Relays[name]
-				prov := r.Provider
+				prov := strings.ToLower(strings.TrimSpace(r.Provider))
 				if prov == "" {
 					prov = "static"
 				}
@@ -84,19 +88,23 @@ func newRelayLsCmd(app *App) *cobra.Command {
 					ddnsDoms = append(ddnsDoms, cfg.DDNS.RelayDomains...)
 				}
 				ddnsDoms = append(ddnsDoms, r.DDNSDomains...)
+				_, epV6 := relay.EffectiveIPs(cfg, st, name)
 				rows = append(rows, relayListRow{
-					Name:       name,
-					Active:     name == activeName,
-					Provider:   prov,
-					Endpoint:   relay.EffectiveEndpoint(cfg, st, name),
-					Ports:      r.EffectivePorts(cfg.Server.ListenPort),
-					SSH:        relay.EffectiveSSHTarget(cfg, st, name),
-					SSHPort:    r.EffectiveSSHPort(),
-					UDPTimeout: r.EffectiveUDPTimeout(),
-					Zone:       zone,
-					ServerID:   serverID,
-					DDNS:       ddnsDoms,
-					Upstream:   upstream,
+					Name:         name,
+					Active:       name == activeName,
+					Provider:     prov,
+					Endpoint:     relay.EffectiveEndpoint(cfg, st, name),
+					EndpointIPv6: epV6,
+					Ports:        r.EffectivePorts(cfg.Server.ListenPort),
+					ListenFamily: r.EffectiveListenFamily(),
+					RemoteFamily: r.EffectiveRemoteFamily(serverEF),
+					SSH:          relay.EffectiveSSHTarget(cfg, st, name),
+					SSHPort:      r.EffectiveSSHPort(),
+					UDPTimeout:   r.EffectiveUDPTimeout(),
+					Zone:         zone,
+					ServerID:     serverID,
+					DDNS:         ddnsDoms,
+					Upstream:     upstream,
 				})
 			}
 
@@ -108,13 +116,16 @@ func newRelayLsCmd(app *App) *cobra.Command {
 				return nil
 			}
 			tw := tabwriter.NewWriter(app.Stdout, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(tw, "NAME\tACTIVE\tPROVIDER\tENDPOINT\tPORTS\tZONE\tSSH\tUPSTREAM")
+			fmt.Fprintln(tw, "NAME\tACTIVE\tPROVIDER\tENDPOINT\tPORTS\tFAMILY\tZONE\tSSH\tUPSTREAM")
 			for _, row := range rows {
 				activeCol := ""
 				if row.Active {
 					activeCol = "*"
 				}
 				epCol := row.Endpoint
+				if row.ListenFamily == "dual" && row.EndpointIPv6 != "" && row.Endpoint != row.EndpointIPv6 {
+					epCol = relay.FormatDDNSAddrs(row.Endpoint, row.EndpointIPv6)
+				}
 				if epCol == "" {
 					epCol = "(stopped)"
 				}
@@ -126,8 +137,9 @@ func newRelayLsCmd(app *App) *cobra.Command {
 				if sshCol == "" {
 					sshCol = "-"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					row.Name, activeCol, row.Provider, epCol, relay.FormatPorts(row.Ports), zoneCol, sshCol, row.Upstream)
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					row.Name, activeCol, row.Provider, epCol, relay.FormatPorts(row.Ports),
+					relay.FormatFamilyArrow(row.ListenFamily, row.RemoteFamily), zoneCol, sshCol, row.Upstream)
 			}
 			return tw.Flush()
 		},
@@ -140,6 +152,8 @@ func newRelaySetupCmd(app *App) *cobra.Command {
 		sshIdentity      string
 		sshPortOverride  int
 		portsOverride    []int
+		listenFamily     string
+		remoteFamily     string
 		udpTimeout       int
 		skipSSHHardening bool
 		skipFirewall     bool
@@ -162,7 +176,7 @@ func newRelaySetupCmd(app *App) *cobra.Command {
 			if len(args) == 1 {
 				name = args[0]
 			}
-			relayOpts, targetOpts, err := resolveRelayOptions(cfg, relaySt, name, sshTarget, sshIdentity, sshPortOverride, portsOverride, udpTimeout, skipSSHHardening, skipFirewall)
+			relayOpts, targetOpts, err := resolveRelayOptions(cfg, relaySt, name, sshTarget, sshIdentity, sshPortOverride, portsOverride, listenFamily, remoteFamily, udpTimeout, skipSSHHardening, skipFirewall)
 			if err != nil {
 				return err
 			}
@@ -181,8 +195,10 @@ func newRelaySetupCmd(app *App) *cobra.Command {
 			}
 			if res.DryRun {
 				fmt.Fprintf(app.Stdout, "dry-run: would run %s\n", strings.Join(res.Command, " "))
-				fmt.Fprintf(app.Stdout, "dry-run: upstream=%s ports=%s\n",
-					net.JoinHostPort(relayOpts.RemoteHost, strconv.Itoa(relayOpts.RemotePort)), relay.FormatPorts(relayOpts.Ports))
+				fmt.Fprintf(app.Stdout, "dry-run: upstream=%s ports=%s family=%s\n",
+					net.JoinHostPort(relayOpts.RemoteHost, strconv.Itoa(relayOpts.RemotePort)),
+					relay.FormatPorts(relayOpts.Ports),
+					relay.FormatFamilyArrow(relayOpts.ListenFamily, relayOpts.RemoteFamily))
 				fmt.Fprintf(app.Stdout, "dry-run: managed files (%d):\n", len(res.ManagedFiles))
 				for _, p := range res.ManagedFiles {
 					fmt.Fprintf(app.Stdout, "  - %s\n", p)
@@ -203,7 +219,9 @@ func newRelaySetupCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&sshTarget, "ssh", "", "SSH target (e.g. root@203.0.113.10 or root@2001:db8::1)")
 	cmd.Flags().StringVar(&sshIdentity, "ssh-identity", "", "optional SSH private key path (-i)")
 	cmd.Flags().IntVar(&sshPortOverride, "ssh-port", 0, "override SSH TCP port (default: relay ssh_port or 22)")
-	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override IPv4 UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().StringVar(&listenFamily, "listen-family", "", "client-facing IP family (ipv4, ipv6, dual; default: ipv4 or relay config)")
+	cmd.Flags().StringVar(&remoteFamily, "remote-family", "", "upstream IP family to server.endpoint (ipv4, ipv6, dual; default: server.endpoint_family or relay config)")
 	cmd.Flags().IntVar(&udpTimeout, "udp-timeout", 0, "override realm UDP NAT idle timeout in seconds (default: 180)")
 	cmd.Flags().BoolVar(&skipSSHHardening, "skip-ssh-hardening", false, "do not modify sshd config on the relay VPS")
 	cmd.Flags().BoolVar(&skipFirewall, "skip-firewall", false, "do not configure nftables on the relay VPS")
@@ -216,6 +234,8 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 		sshIdentity      string
 		sshPortOverride  int
 		portsOverride    []int
+		listenFamily     string
+		remoteFamily     string
 		udpTimeout       int
 		skipSSHHardening bool
 		skipFirewall     bool
@@ -238,7 +258,7 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 			if len(args) == 1 {
 				name = args[0]
 			}
-			relayOpts, targetOpts, err := resolveRelayOptions(cfg, relaySt, name, sshTarget, sshIdentity, sshPortOverride, portsOverride, udpTimeout, skipSSHHardening, skipFirewall)
+			relayOpts, targetOpts, err := resolveRelayOptions(cfg, relaySt, name, sshTarget, sshIdentity, sshPortOverride, portsOverride, listenFamily, remoteFamily, udpTimeout, skipSSHHardening, skipFirewall)
 			if err != nil {
 				return err
 			}
@@ -257,8 +277,8 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 
 			fmt.Fprintf(app.Stdout, "Relay target: %s\n", res.SSHTarget)
 			fmt.Fprintf(app.Stdout, "Realm binary: %s\n", res.Live.RealmVersion)
-			if res.Live.ResolvedIPv6 != "" {
-				fmt.Fprintf(app.Stdout, "Resolved IPv6: %s\n", res.Live.ResolvedIPv6)
+			if res.Live.ResolvedRemote != "" {
+				fmt.Fprintf(app.Stdout, "Resolved remote: %s\n", res.Live.ResolvedRemote)
 			}
 			if len(res.Live.ListeningPorts) > 0 {
 				fmt.Fprintf(app.Stdout, "Listening UDP: %s\n", strings.Join(res.Live.ListeningPorts, ", "))
@@ -302,7 +322,9 @@ func newRelayDiffCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&sshTarget, "ssh", "", "SSH target (e.g. root@203.0.113.10 or root@2001:db8::1)")
 	cmd.Flags().StringVar(&sshIdentity, "ssh-identity", "", "optional SSH private key path (-i)")
 	cmd.Flags().IntVar(&sshPortOverride, "ssh-port", 0, "override SSH TCP port (default: relay ssh_port or 22)")
-	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override IPv4 UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().StringVar(&listenFamily, "listen-family", "", "client-facing IP family (ipv4, ipv6, dual; default: ipv4 or relay config)")
+	cmd.Flags().StringVar(&remoteFamily, "remote-family", "", "upstream IP family to server.endpoint (ipv4, ipv6, dual; default: server.endpoint_family or relay config)")
 	cmd.Flags().IntVar(&udpTimeout, "udp-timeout", 0, "override realm UDP NAT idle timeout in seconds (default: 180)")
 	cmd.Flags().BoolVar(&skipSSHHardening, "skip-ssh-hardening", false, "ignore sshd hardening config in diff")
 	cmd.Flags().BoolVar(&skipFirewall, "skip-firewall", false, "ignore nftables config in diff")
@@ -323,6 +345,8 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 		sshIdentity          string
 		sshPortOverride      int
 		portsOverride        []int
+		listenFamily         string
+		remoteFamily         string
 		udpTimeout           int
 		skipSSHHardening     bool
 		skipFirewall         bool
@@ -351,9 +375,24 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				return fmt.Errorf("unknown relay %q (configured relays: %s)", name, strings.Join(avail, ", "))
 			}
 
-			relayOpts, _, err := resolveRelayOptions(cfg, nil, name, "", sshIdentity, sshPortOverride, portsOverride, udpTimeout, skipSSHHardening, skipFirewall)
+			relayOpts, _, err := resolveRelayOptions(cfg, nil, name, "", sshIdentity, sshPortOverride, portsOverride, listenFamily, remoteFamily, udpTimeout, skipSSHHardening, skipFirewall)
 			if err != nil {
 				return err
+			}
+
+			effectiveCfg := cfg
+			if strings.TrimSpace(listenFamily) != "" || strings.TrimSpace(remoteFamily) != "" {
+				cfgCopy := *cfg
+				relaysCopy := make(map[string]config.RelayConfig, len(cfg.Relays))
+				for k, v := range cfg.Relays {
+					relaysCopy[k] = v
+				}
+				rUpdated := rCfg
+				rUpdated.ListenFamily = relayOpts.ListenFamily
+				rUpdated.RemoteFamily = relayOpts.RemoteFamily
+				relaysCopy[name] = rUpdated
+				cfgCopy.Relays = relaysCopy
+				effectiveCfg = &cfgCopy
 			}
 
 			store := relay.NewStateStore(cfg.ResolveRelayStatePath())
@@ -388,12 +427,18 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				if !noDDNS && cfg.DDNS.Enabled && (len(cfg.DDNS.RelayDomains) > 0 || len(rCfg.DDNSDomains) > 0) {
 					doms := append([]string{}, cfg.DDNS.RelayDomains...)
 					doms = append(doms, rCfg.DDNSDomains...)
-					targetDesc := "new relay IPv4"
-					if res.ActiveEndpoint != "" {
+					targetDesc := "new relay " + relayOpts.ListenFamily
+					if strings.TrimSpace(rCfg.Provider) == "" {
+						v4, v6, ok := relay.EffectiveDDNSAddrs(effectiveCfg, nil, name)
+						if !ok {
+							return fmt.Errorf("relay %q has no %s address for relay DDNS", name, relayOpts.ListenFamily)
+						}
+						targetDesc = relay.FormatDDNSAddrs(v4, v6)
+					} else if res.ActiveEndpoint != "" {
 						targetDesc = res.ActiveEndpoint
 					}
 					res.PlannedSteps = append(res.PlannedSteps,
-						fmt.Sprintf("update %s A record(s) [%s] -> %s", cfg.DDNS.Provider, strings.Join(doms, ", "), targetDesc))
+						fmt.Sprintf("update %s DNS record(s) [%s] -> %s", cfg.DDNS.Provider, strings.Join(doms, ", "), targetDesc))
 				}
 				if app.JSONOutput {
 					return app.writeJSON(rotateCommandOutput{Rotation: res})
@@ -407,9 +452,9 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 
 			if !noDDNS && cfg.DDNS.Enabled {
 				if progressLog != nil {
-					fmt.Fprintln(progressLog, "==> Publishing relay DDNS A record(s)...")
+					fmt.Fprintln(progressLog, "==> Publishing relay DDNS record(s)...")
 				}
-				ddnsOutcomes, err = publishRelayDDNSNow(cmd.Context(), app, cfg)
+				ddnsOutcomes, err = publishRelayDDNSNow(cmd.Context(), app, effectiveCfg)
 				if err != nil {
 					return fmt.Errorf("relay rotated to %s (%s), but DDNS publish failed (run `awg-manager ddns once --relay-only` to retry): %w",
 						name, res.ActiveEndpoint, err)
@@ -426,14 +471,14 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 				fmt.Fprintf(app.Stdout, "active relay: %s (%s)\n", res.RelayName, res.ActiveEndpoint)
 			}
 			if res.PreviousDeleted && res.PreviousInstance != nil {
-				fmt.Fprintf(app.Stdout, "previous VM deleted: %s (%s)\n", res.PreviousInstance.ServerID, res.PreviousInstance.IPv4)
+				fmt.Fprintf(app.Stdout, "previous VM deleted: %s (%s)\n", res.PreviousInstance.ServerID, relay.FormatDDNSAddrs(res.PreviousInstance.IPv4, res.PreviousInstance.IPv6))
 			}
 			if res.DeleteWarning != "" {
 				fmt.Fprintf(app.Stdout, "warning: %s\n", res.DeleteWarning)
 			}
 			for _, d := range ddnsOutcomes {
 				fmt.Fprintf(app.Stdout, "ddns %s -> %s (updated=%v): %s\n",
-					strings.Join(d.Domains, ","), d.IPv4, d.Updated, d.Message)
+					strings.Join(d.Domains, ","), relay.FormatDDNSAddrs(d.IPv4, d.IPv6), d.Updated, d.Message)
 			}
 			return nil
 		},
@@ -445,7 +490,9 @@ func newRelayRotateCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&sshPublicKey, "ssh-public-key", "", "SSH public key file or string to inject into the new VM")
 	cmd.Flags().StringVar(&sshIdentity, "ssh-identity", "", "optional SSH private key path (-i)")
 	cmd.Flags().IntVar(&sshPortOverride, "ssh-port", 0, "override SSH TCP port (default: relay ssh_port or 22)")
-	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override IPv4 UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().IntSliceVar(&portsOverride, "ports", nil, "override UDP listen ports (comma-separated, e.g. 51820,443)")
+	cmd.Flags().StringVar(&listenFamily, "listen-family", "", "override client-facing IP family (ipv4, ipv6, dual; default: ipv4 or relay config)")
+	cmd.Flags().StringVar(&remoteFamily, "remote-family", "", "override upstream IP family to server.endpoint (ipv4, ipv6, dual; default: server.endpoint_family or relay config)")
 	cmd.Flags().IntVar(&udpTimeout, "udp-timeout", 0, "override realm UDP NAT idle timeout in seconds (default: 180)")
 	cmd.Flags().BoolVar(&skipSSHHardening, "skip-ssh-hardening", false, "do not modify sshd config on the relay VPS")
 	cmd.Flags().BoolVar(&skipFirewall, "skip-firewall", false, "do not configure nftables on the relay VPS")
@@ -462,7 +509,7 @@ func newRelayUseCmd(app *App) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "use <relay-name>",
 		Aliases: []string{"switch"},
-		Short:   "Switch the active relay in runtime state and publish its IPv4 to relay DDNS",
+		Short:   "Switch the active relay in runtime state and publish its IP(s) to relay DDNS",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := app.loadConfig()
@@ -489,28 +536,32 @@ func newRelayUseCmd(app *App) *cobra.Command {
 			}
 
 			if app.DryRun {
+				var plannedTargets []relay.DDNSTarget
 				var plannedDDNS []string
 				if !noDDNS && cfg.DDNS.Enabled {
-					rCfg := cfg.Relays[name]
-					if len(cfg.DDNS.RelayDomains) > 0 || len(rCfg.DDNSDomains) > 0 {
-						if _, ok := relay.EffectiveIPv4(cfg, st, name); !ok {
-							return fmt.Errorf("relay %q endpoint %q is not an IPv4 address for relay DDNS", name, ep)
-						}
-						plannedDDNS = append(plannedDDNS, cfg.DDNS.RelayDomains...)
-						plannedDDNS = append(plannedDDNS, rCfg.DDNSDomains...)
+					simSt := *st
+					simSt.ActiveRelay = name
+					plannedTargets, err = relay.ResolveDDNSTargets(cfg, &simSt)
+					if err != nil {
+						return err
+					}
+					for _, rt := range plannedTargets {
+						plannedDDNS = append(plannedDDNS, rt.Domains...)
 					}
 				}
 				if app.JSONOutput {
 					return app.writeJSON(map[string]any{
-						"dry_run":      true,
-						"active_relay": name,
-						"endpoint":     ep,
-						"ddns_domains": plannedDDNS,
+						"dry_run":       true,
+						"active_relay":  name,
+						"endpoint":      ep,
+						"ddns_domains":  plannedDDNS,
+						"relay_targets": plannedTargets,
 					})
 				}
 				fmt.Fprintf(app.Stdout, "dry-run: would switch active relay to %s (%s)\n", name, ep)
-				if len(plannedDDNS) > 0 {
-					fmt.Fprintf(app.Stdout, "dry-run: would update %s relay DDNS [%s] -> %s\n", cfg.DDNS.Provider, strings.Join(plannedDDNS, ", "), ep)
+				for _, rt := range plannedTargets {
+					fmt.Fprintf(app.Stdout, "dry-run: would update %s relay DDNS [%s] -> %s (relay=%s)\n",
+						cfg.DDNS.Provider, strings.Join(rt.Domains, ", "), relay.FormatDDNSAddrs(rt.IPv4, rt.IPv6), rt.RelayName)
 				}
 				return nil
 			}
@@ -540,7 +591,7 @@ func newRelayUseCmd(app *App) *cobra.Command {
 			fmt.Fprintf(app.Stdout, "active relay: %s (%s)\n", name, ep)
 			for _, d := range ddnsOutcomes {
 				fmt.Fprintf(app.Stdout, "ddns %s -> %s (updated=%v): %s\n",
-					strings.Join(d.Domains, ","), d.IPv4, d.Updated, d.Message)
+					strings.Join(d.Domains, ","), relay.FormatDDNSAddrs(d.IPv4, d.IPv6), d.Updated, d.Message)
 			}
 			return nil
 		},
@@ -590,7 +641,7 @@ func newRelayDownCmd(app *App) *cobra.Command {
 			if res.DryRun {
 				if !res.AlreadyAbsent && !noDDNS && cfg.DDNS.Enabled && res.ActiveChanged && len(cfg.DDNS.RelayDomains) > 0 && res.ActiveRelay != "" {
 					res.PlannedSteps = append(res.PlannedSteps,
-						fmt.Sprintf("update %s A record(s) [%s] -> fallback relay %q", cfg.DDNS.Provider, strings.Join(cfg.DDNS.RelayDomains, ", "), res.ActiveRelay))
+						fmt.Sprintf("update %s DNS record(s) [%s] -> fallback relay %q", cfg.DDNS.Provider, strings.Join(cfg.DDNS.RelayDomains, ", "), res.ActiveRelay))
 				}
 				if app.JSONOutput {
 					return app.writeJSON(downCommandOutput{Down: res})
@@ -628,13 +679,13 @@ func newRelayDownCmd(app *App) *cobra.Command {
 			if app.JSONOutput {
 				return app.writeJSON(downCommandOutput{Down: res, DDNS: ddnsOutcomes})
 			}
-			fmt.Fprintf(app.Stdout, "deleted %s (%s, %s)\n", name, res.Deleted.ServerID, res.Deleted.IPv4)
+			fmt.Fprintf(app.Stdout, "deleted %s (%s, %s)\n", name, res.Deleted.ServerID, relay.FormatDDNSAddrs(res.Deleted.IPv4, res.Deleted.IPv6))
 			if res.ActiveRelay != "" {
 				fmt.Fprintf(app.Stdout, "active relay: %s\n", res.ActiveRelay)
 			}
 			for _, d := range ddnsOutcomes {
 				fmt.Fprintf(app.Stdout, "ddns %s -> %s (updated=%v): %s\n",
-					strings.Join(d.Domains, ","), d.IPv4, d.Updated, d.Message)
+					strings.Join(d.Domains, ","), relay.FormatDDNSAddrs(d.IPv4, d.IPv6), d.Updated, d.Message)
 			}
 			return nil
 		},
@@ -652,12 +703,17 @@ func resolveRelayOptions(
 	sshIdentity string,
 	sshPortOverride int,
 	portsOverride []int,
+	listenFamilyOverride string,
+	remoteFamilyOverride string,
 	udpTimeoutOverride int,
 	skipSSHHardening bool,
 	skipFirewall bool,
 ) (relay.Options, relay.TargetOptions, error) {
 	var rCfg *config.RelayConfig
 	ports := []int{cfg.Server.ListenPort}
+	serverEF := cfg.Server.EffectiveEndpointFamily()
+	listenFamily := "ipv4"
+	remoteFamily := serverEF
 	sshPort := 22
 	udpTimeout := 180
 
@@ -673,12 +729,20 @@ func resolveRelayOptions(
 		rCopy := r
 		rCfg = &rCopy
 		ports = r.EffectivePorts(cfg.Server.ListenPort)
+		listenFamily = r.EffectiveListenFamily()
+		remoteFamily = r.EffectiveRemoteFamily(serverEF)
 		sshPort = r.EffectiveSSHPort()
 		udpTimeout = r.EffectiveUDPTimeout()
 	}
 
 	if len(portsOverride) > 0 {
 		ports = portsOverride
+	}
+	if lf := strings.TrimSpace(listenFamilyOverride); lf != "" {
+		listenFamily = lf
+	}
+	if rf := strings.TrimSpace(remoteFamilyOverride); rf != "" {
+		remoteFamily = rf
 	}
 	if sshPortOverride != 0 {
 		sshPort = sshPortOverride
@@ -691,6 +755,8 @@ func resolveRelayOptions(
 		RemoteHost:       cfg.Server.Endpoint,
 		RemotePort:       cfg.Server.ListenPort,
 		Ports:            ports,
+		ListenFamily:     listenFamily,
+		RemoteFamily:     remoteFamily,
 		SSHPort:          sshPort,
 		UDPTimeout:       udpTimeout,
 		SkipSSHHardening: skipSSHHardening,

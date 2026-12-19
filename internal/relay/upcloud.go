@@ -213,8 +213,8 @@ func parseUpCloudServerJSON(raw []byte, req CreateServerRequest) (ManagedInstanc
 			}
 		}
 	}
-	if ipv4 == "" {
-		return ManagedInstance{}, fmt.Errorf("upctl server %s has no public IPv4 address", srv.UUID)
+	if ipv4 == "" && ipv6 == "" {
+		return ManagedInstance{}, fmt.Errorf("upctl server %s has no public IPv4 or IPv6 address", srv.UUID)
 	}
 
 	plan := srv.Plan

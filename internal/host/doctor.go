@@ -152,7 +152,7 @@ func Doctor(
 	// 7. DDNS
 	if cfg.DDNS.Enabled {
 		if len(cfg.DDNS.Domains) > 0 {
-			addrs, err := selector.Select(cfg.DDNS.IPFamily, cfg.DDNS.Interface, cfg.DDNS.PreferStable())
+			addrs, err := selector.Select(cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.Interface, cfg.DDNS.PreferStable())
 			if err != nil {
 				checks = append(checks, CheckResult{Name: "ddns-ip", Status: "fail", Detail: err.Error()})
 			} else {

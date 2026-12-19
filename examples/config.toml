@@ -7,6 +7,7 @@ subnet = "10.9.0.0/24"              # IPv4 VPN subnet (.1 assigned to server, .2
 listen_port = 51820                 # UDP listen port
 mtu = 1280                          # 1280 is safe for IPv6 outer transport encapsulation
 endpoint = "vpn.example.org"        # Public hostname or IP clients connect to (without port)
+endpoint_family = "ipv4"            # Outer transport IP family of endpoint: "ipv4" (default), "ipv6", or "dual" (also drives host DDNS)
 state_dir = "/var/lib/awg-manager"  # Machine-local keys and peer registry (chmod 0700)
 awg_dir = "/etc/amnezia/amneziawg"  # Directory where <interface>.conf is rendered for awg-quick
 # relay_state_file = ""             # Optional shared path for relays.json (useful if system ddns unit + non-root CLI share relay state)
@@ -42,9 +43,8 @@ jmax = 96
 enabled = false                     # Set true to enable built-in dynamic DNS updates
 provider = "duckdns"
 domains = ["myhost"]                # DuckDNS subdomain(s) without .duckdns.org
-# relay_domains = ["myhost-relay"]  # Optional DuckDNS subdomain(s) updated with the active relay's IPv4 (A record only)
+# relay_domains = ["myhost-relay"]  # Optional DuckDNS subdomain(s) updated with the active relay's IP(s) per listen_family
 # relay_default = "vps1"            # Optional default relay (auto-defaults when only one static relay exists)
-ip_family = "ipv6"                  # "ipv6", "ipv4", or "dual"
 interface = ""                      # Optional NIC filter (e.g. "eth0", "wlan0")
 prefer_stable_ipv6 = true           # Prefer non-temporary (non-privacy-extension) global IPv6
 refresh_interval = "1h"
@@ -76,15 +76,18 @@ enabled = false                     # Optionally configure a static IPv6 interfa
 interface = ""                      # e.g. "eth0" or "wlan0"
 token = ""                          # e.g. "::a1b2:c3d4:e5f6:7890"
 
-# Optional external IPv4-to-IPv6 UDP relay VPS(es) for IPv4-only client networks:
+# Optional external UDP relay VPS(es) (supports IPv4/IPv6/dual-stack on both client and upstream sides):
 # [relays.vps1]
-# endpoint = "203.0.113.10"         # Public IPv4 (or hostname) clients connect to
+# endpoint = "203.0.113.10"         # Public IPv4, IPv6, or hostname clients connect to
+# endpoint_ipv6 = ""                # Optional IPv6 address for static dual-stack relays
 # ports = [51820, 443]              # Outer UDP port(s) forwarded to [server].endpoint:listen_port (omit to reuse listen_port)
+# listen_family = "ipv4"            # Client-facing IP family: "ipv4" (default), "ipv6", or "dual"
+# remote_family = "ipv4"            # Upstream IP family (inherits server.endpoint_family; optional override when dual)
 # ssh = "root@2001:db8::1"          # Optional SSH target for `awg-manager relay setup/diff vps1`
 # ssh_port = 22                     # SSH TCP port kept open in VPS nftables (default: 22)
 # ssh_identity = ""                 # Optional SSH private key path (-i)
 # udp_timeout = 180                 # realm UDP NAT idle timeout in seconds (default: 180)
-# ddns_domains = []                 # Optional per-relay DuckDNS subdomain(s) (A record only)
+# ddns_domains = []                 # Optional per-relay DuckDNS subdomain(s) (A, AAAA, or both per listen_family)
 #
 # Optional on-demand hourly cloud backup relay (rotated via `awg-manager relay rotate upcloud`):
 # [relays.upcloud]
@@ -93,6 +96,8 @@ token = ""                          # e.g. "::a1b2:c3d4:e5f6:7890"
 # plan = "STARTER-1xCPU-1GB"        # Default UpCloud Starter plan
 # os = "Debian GNU/Linux 12 (Bookworm)"
 # ports = [51820, 443]
+# listen_family = "ipv4"            # Default "ipv4"; set "ipv6" or "dual" as needed
+# remote_family = "ipv4"            # Optional; inherits server.endpoint_family
 # ssh_public_key = "~/.ssh/id_ed25519.pub"
 # ssh_identity = "~/.ssh/id_ed25519"
 # disable_provider_firewall = true  # Disable UpCloud outer firewall (VM manages its own nftables)

@@ -22,7 +22,7 @@ func buildDDNSDaemon(app *App, cfg *config.Config, logger *slog.Logger) *ddns.Da
 		provider = ddns.NewDuckDNSProvider()
 	}
 	tokens := ddns.NewTokenResolver(cfg.DDNS.Token, app.Runner, logger)
-	daemon := ddns.NewDaemon(cfg.DDNS, provider, tokens, app.Selector, app.Watcher, logger)
+	daemon := ddns.NewDaemon(cfg.DDNS, cfg.Server.EffectiveEndpointFamily(), provider, tokens, app.Selector, app.Watcher, logger)
 
 	relayStatePath := cfg.ResolveRelayStatePath()
 	daemon.SetRelayStatePath(relayStatePath)
@@ -41,6 +41,7 @@ func buildDDNSDaemon(app *App, cfg *config.Config, logger *slog.Logger) *ddns.Da
 				Name:    t.RelayName,
 				Domains: t.Domains,
 				IPv4:    t.IPv4,
+				IPv6:    t.IPv6,
 			})
 		}
 		return out, nil
@@ -114,7 +115,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 			if app.DryRun {
 				var hostAddrs any
 				if !relayOnly && len(cfg.DDNS.Domains) > 0 {
-					addrs, err := app.Selector.Select(cfg.DDNS.IPFamily, cfg.DDNS.Interface, cfg.DDNS.PreferStable())
+					addrs, err := app.Selector.Select(cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.Interface, cfg.DDNS.PreferStable())
 					if err != nil {
 						return err
 					}
@@ -129,24 +130,27 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 					return err
 				}
 				if app.JSONOutput {
-					return app.writeJSON(map[string]any{
+					payload := map[string]any{
 						"dry_run":       true,
 						"provider":      cfg.DDNS.Provider,
-						"domains":       cfg.DDNS.Domains,
-						"addresses":     hostAddrs,
 						"relay_targets": relayTargets,
-					})
+					}
+					if !relayOnly {
+						payload["domains"] = cfg.DDNS.Domains
+						payload["addresses"] = hostAddrs
+					}
+					return app.writeJSON(payload)
 				}
 				if !relayOnly && len(cfg.DDNS.Domains) > 0 {
 					fmt.Fprintf(app.Stdout, "dry-run: would update %s (%s) via %s\n",
-						strings.Join(cfg.DDNS.Domains, ","), cfg.DDNS.IPFamily, cfg.DDNS.Provider)
+						strings.Join(cfg.DDNS.Domains, ","), cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.Provider)
 				}
 				if len(relayTargets) == 0 && relayOnly {
 					fmt.Fprintln(app.Stdout, "dry-run: no relay DDNS targets configured")
 				}
 				for _, rt := range relayTargets {
 					fmt.Fprintf(app.Stdout, "dry-run: would update relay %s (%s -> %s) via %s\n",
-						rt.RelayName, strings.Join(rt.Domains, ","), rt.IPv4, cfg.DDNS.Provider)
+						rt.RelayName, strings.Join(rt.Domains, ","), relay.FormatDDNSAddrs(rt.IPv4, rt.IPv6), cfg.DDNS.Provider)
 				}
 				return nil
 			}
@@ -168,7 +172,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 				}
 				for _, r := range relays {
 					fmt.Fprintf(app.Stdout, "relay %s (%s -> %s): updated=%v %s\n",
-						r.Name, strings.Join(r.Domains, ","), r.IPv4, r.Updated, r.Message)
+						r.Name, strings.Join(r.Domains, ","), relay.FormatDDNSAddrs(r.IPv4, r.IPv6), r.Updated, r.Message)
 				}
 				return nil
 			}
@@ -185,7 +189,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 			}
 			for _, r := range out.Relays {
 				fmt.Fprintf(app.Stdout, "relay %s (%s -> %s): updated=%v %s\n",
-					r.Name, strings.Join(r.Domains, ","), r.IPv4, r.Updated, r.Message)
+					r.Name, strings.Join(r.Domains, ","), relay.FormatDDNSAddrs(r.IPv4, r.IPv6), r.Updated, r.Message)
 			}
 			return nil
 		},
@@ -197,7 +201,7 @@ func newDDNSOnceCmd(app *App) *cobra.Command {
 func newDDNSStatusCmd(app *App) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Inspect configured DDNS settings and currently detected global IP address(es)",
+		Short: "Inspect configured DDNS settings, host global IP address(es), and relay DDNS targets",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cfg, _, err := app.loadConfig()
@@ -215,7 +219,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 				IPv6 string
 			}
 			if hasHost {
-				a, err := app.Selector.Select(cfg.DDNS.IPFamily, cfg.DDNS.Interface, cfg.DDNS.PreferStable())
+				a, err := app.Selector.Select(cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.Interface, cfg.DDNS.PreferStable())
 				addrs = a
 				addrErr = err
 				hostAddrSet.IPv4 = a.IPv4
@@ -244,7 +248,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 				"active_relay":       relay.ActiveRelayName(cfg, relaySt),
 				"relay_state_file":   relayStatePath,
 				"relay_targets":      relayTargets,
-				"ip_family":          cfg.DDNS.IPFamily,
+				"endpoint_family":    cfg.Server.EffectiveEndpointFamily(),
 				"interface":          cfg.DDNS.Interface,
 				"prefer_stable_ipv6": cfg.DDNS.PreferStable(),
 				"token_source":       tokens.SourceDescription(),
@@ -275,7 +279,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 				)
 			}
 			if hasHost {
-				fmt.Fprintf(app.Stdout, "ip_family:     %s (prefer_stable_ipv6=%v)\n", cfg.DDNS.IPFamily, cfg.DDNS.PreferStable())
+				fmt.Fprintf(app.Stdout, "endpoint_family: %s (prefer_stable_ipv6=%v)\n", cfg.Server.EffectiveEndpointFamily(), cfg.DDNS.PreferStable())
 				if cfg.DDNS.Interface != "" {
 					fmt.Fprintf(app.Stdout, "interface:     %s\n", cfg.DDNS.Interface)
 				}
@@ -298,7 +302,7 @@ func newDDNSStatusCmd(app *App) *cobra.Command {
 			} else {
 				for _, rt := range relayTargets {
 					fmt.Fprintf(app.Stdout, "relay_ddns:    %s -> %s (relay=%s)\n",
-						strings.Join(rt.Domains, ", "), rt.IPv4, rt.RelayName)
+						strings.Join(rt.Domains, ", "), relay.FormatDDNSAddrs(rt.IPv4, rt.IPv6), rt.RelayName)
 				}
 			}
 			return nil

@@ -47,9 +47,19 @@ type ServerConfig struct {
 	ListenPort     int    `toml:"listen_port"`
 	MTU            int    `toml:"mtu"`
 	Endpoint       string `toml:"endpoint"`
+	EndpointFamily string `toml:"endpoint_family"`
 	StateDir       string `toml:"state_dir"`
 	AWGDir         string `toml:"awg_dir"`
 	RelayStateFile string `toml:"relay_state_file"`
+}
+
+// EffectiveEndpointFamily returns the normalized endpoint_family ("ipv4", "ipv6", or "dual"),
+// defaulting to "ipv4" when unset.
+func (s ServerConfig) EffectiveEndpointFamily() string {
+	if f := strings.ToLower(strings.TrimSpace(s.EndpointFamily)); f != "" {
+		return f
+	}
+	return "ipv4"
 }
 
 // ClientDefaultsConfig configures defaults embedded into generated client configs.
@@ -99,7 +109,6 @@ type DDNSConfig struct {
 	Domains          []string    `toml:"domains"`
 	RelayDomains     []string    `toml:"relay_domains"`
 	RelayDefault     string      `toml:"relay_default"`
-	IPFamily         string      `toml:"ip_family"`
 	Interface        string      `toml:"interface"`
 	PreferStableIPv6 *bool       `toml:"prefer_stable_ipv6"`
 	RefreshInterval  string      `toml:"refresh_interval"`
@@ -160,11 +169,15 @@ func (t IPv6TokenConfig) NormalizedToken() string {
 	return tok
 }
 
-// RelayConfig defines an external IPv4-to-IPv6 UDP relay VPS forwarding traffic
-// to [server].endpoint:[server].listen_port.
+// RelayConfig defines an external UDP relay VPS forwarding traffic
+// between listen_family (ipv4/ipv6/dual) and [server].endpoint:[server].listen_port
+// over remote_family (ipv6/ipv4/dual).
 type RelayConfig struct {
 	Endpoint                string   `toml:"endpoint"`
+	EndpointIPv6            string   `toml:"endpoint_ipv6"`
 	Ports                   []int    `toml:"ports"`
+	ListenFamily            string   `toml:"listen_family"`
+	RemoteFamily            string   `toml:"remote_family"`
 	SSH                     string   `toml:"ssh"`
 	SSHPort                 int      `toml:"ssh_port"`
 	SSHIdentity             string   `toml:"ssh_identity"`
@@ -210,6 +223,27 @@ func (r RelayConfig) EffectiveSSHPort() int {
 		return r.SSHPort
 	}
 	return 22
+}
+
+// EffectiveListenFamily returns the normalized listen_family value ("ipv4", "ipv6", or "dual"),
+// defaulting to "ipv4" when unset.
+func (r RelayConfig) EffectiveListenFamily() string {
+	if f := strings.ToLower(strings.TrimSpace(r.ListenFamily)); f != "" {
+		return f
+	}
+	return "ipv4"
+}
+
+// EffectiveRemoteFamily returns the normalized remote_family value ("ipv4", "ipv6", or "dual"),
+// inheriting serverEndpointFamily (or defaulting to "ipv4" if both are empty).
+func (r RelayConfig) EffectiveRemoteFamily(serverEndpointFamily string) string {
+	if f := strings.ToLower(strings.TrimSpace(r.RemoteFamily)); f != "" {
+		return f
+	}
+	if sf := strings.ToLower(strings.TrimSpace(serverEndpointFamily)); sf != "" {
+		return sf
+	}
+	return "ipv4"
 }
 
 // EffectiveUDPTimeout returns UDPTimeout or the default 180 seconds when unset.
@@ -323,6 +357,12 @@ func (c *Config) ResolveRelayEndpoint(name string, portOverride int) (string, er
 		return "", fmt.Errorf("unknown relay %q (configured relays: %s)", name, strings.Join(avail, ", "))
 	}
 	ep := strings.TrimSpace(r.Endpoint)
+	if r.EffectiveListenFamily() == "ipv6" && strings.TrimSpace(r.EndpointIPv6) != "" {
+		ep = strings.TrimSpace(r.EndpointIPv6)
+	}
+	if ep == "" {
+		ep = strings.TrimSpace(r.EndpointIPv6)
+	}
 	if ep == "" {
 		return "", fmt.Errorf("relay %q has no static endpoint configured (spin it up with `awg-manager relay rotate %s` first)", name, name)
 	}
@@ -341,12 +381,13 @@ func Default() Config {
 	t := true
 	return Config{
 		Server: ServerConfig{
-			Interface:  "awg0",
-			Subnet:     "10.9.0.0/24",
-			ListenPort: 51820,
-			MTU:        1280,
-			StateDir:   "/var/lib/awg-manager",
-			AWGDir:     "/etc/amnezia/amneziawg",
+			Interface:      "awg0",
+			Subnet:         "10.9.0.0/24",
+			ListenPort:     51820,
+			MTU:            1280,
+			EndpointFamily: "ipv4",
+			StateDir:       "/var/lib/awg-manager",
+			AWGDir:         "/etc/amnezia/amneziawg",
 		},
 		ClientDefaults: ClientDefaultsConfig{
 			DNS:                 []string{"9.9.9.9"},
@@ -362,7 +403,6 @@ func Default() Config {
 		DDNS: DDNSConfig{
 			Enabled:          false,
 			Provider:         "duckdns",
-			IPFamily:         "ipv6",
 			PreferStableIPv6: &t,
 			RefreshInterval:  "1h",
 			RetryInterval:    "30s",
@@ -475,6 +515,23 @@ func (c *Config) Validate() error {
 	} else if _, err := netip.ParseAddr(ep); err != nil {
 		if _, _, splitErr := net.SplitHostPort(ep); splitErr == nil {
 			addErr("server.endpoint %q must be a hostname or IP without port (use server.listen_port)", ep)
+		} else if strings.HasPrefix(ep, "[") || strings.HasSuffix(ep, "]") {
+			addErr("server.endpoint %q must not use brackets around IPv6 addresses (use plain IPv6 without brackets)", ep)
+		}
+	}
+	efRaw := strings.ToLower(strings.TrimSpace(c.Server.EndpointFamily))
+	switch efRaw {
+	case "", "ipv4", "ipv6", "dual":
+	default:
+		addErr("server.endpoint_family %q must be one of: ipv4, ipv6, dual", c.Server.EndpointFamily)
+	}
+	ef := c.Server.EffectiveEndpointFamily()
+	if srvAddr, err := netip.ParseAddr(ep); err == nil {
+		if srvAddr.Is4() && ef == "ipv6" {
+			addErr("server.endpoint_family is %q but server.endpoint %q is an IPv4 address", ef, ep)
+		}
+		if srvAddr.Is6() && ef == "ipv4" {
+			addErr("server.endpoint_family is %q but server.endpoint %q is an IPv6 address", ef, ep)
 		}
 	}
 	if strings.TrimSpace(c.Server.StateDir) == "" {
@@ -592,11 +649,6 @@ func (c *Config) Validate() error {
 				addErr("ddns.domains contains invalid entry %q", dom)
 			}
 		}
-		switch c.DDNS.IPFamily {
-		case "ipv6", "ipv4", "dual":
-		default:
-			addErr("ddns.ip_family %q must be one of: ipv6, ipv4, dual", c.DDNS.IPFamily)
-		}
 		if d, err := time.ParseDuration(c.DDNS.RefreshInterval); err != nil || d < time.Minute {
 			addErr("ddns.refresh_interval %q must be a valid duration >= 1m", c.DDNS.RefreshInterval)
 		}
@@ -664,14 +716,15 @@ func (c *Config) Validate() error {
 		if name == "active" || name == "ddns" {
 			addErr("relays.%s uses reserved name %q", name, name)
 		}
-		prov := strings.TrimSpace(r.Provider)
+		prov := strings.ToLower(strings.TrimSpace(r.Provider))
 		switch prov {
 		case "", "upcloud":
 		default:
-			addErr("relays.%s.provider %q is unsupported (supported: upcloud)", name, prov)
+			addErr("relays.%s.provider %q is unsupported (supported: upcloud)", name, r.Provider)
 		}
 		rep := strings.TrimSpace(r.Endpoint)
-		if rep == "" && prov == "" {
+		rep6 := strings.TrimSpace(r.EndpointIPv6)
+		if rep == "" && rep6 == "" && prov == "" {
 			addErr("relays.%s.endpoint is required", name)
 		} else if rep != "" {
 			if strings.ContainsAny(rep, " \t\r\n") {
@@ -679,7 +732,54 @@ func (c *Config) Validate() error {
 			} else if _, err := netip.ParseAddr(rep); err != nil {
 				if _, _, splitErr := net.SplitHostPort(rep); splitErr == nil {
 					addErr("relays.%s.endpoint %q must be a hostname or IP without port (use relays.%s.ports)", name, rep, name)
+				} else if strings.HasPrefix(rep, "[") || strings.HasSuffix(rep, "]") {
+					addErr("relays.%s.endpoint %q must not use brackets around IPv6 addresses (use plain IPv6 without brackets)", name, rep)
 				}
+			}
+		}
+		if rep6 != "" {
+			if addr, err := netip.ParseAddr(rep6); err != nil || !addr.Is6() {
+				addErr("relays.%s.endpoint_ipv6 %q must be a valid IPv6 address", name, rep6)
+			}
+		}
+		lfRaw := strings.ToLower(strings.TrimSpace(r.ListenFamily))
+		switch lfRaw {
+		case "", "ipv4", "ipv6", "dual":
+		default:
+			addErr("relays.%s.listen_family %q must be one of: ipv4, ipv6, dual", name, r.ListenFamily)
+		}
+		lf := r.EffectiveListenFamily()
+		if lf == "ipv4" {
+			if rep != "" {
+				if addr, err := netip.ParseAddr(rep); err == nil && addr.Is6() {
+					addErr("relays.%s.listen_family is %q but relays.%s.endpoint %q is an IPv6 address", name, lf, name, rep)
+				}
+			} else if rep6 != "" {
+				addErr("relays.%s.listen_family is %q but only endpoint_ipv6 is configured (set relays.%s.endpoint to an IPv4 address or hostname)", name, lf, name)
+			}
+		} else if lf == "ipv6" {
+			if rep6 == "" && rep != "" {
+				if addr, err := netip.ParseAddr(rep); err == nil && addr.Is4() {
+					addErr("relays.%s.listen_family is %q but relays.%s.endpoint %q is an IPv4 address (set endpoint_ipv6 or an IPv6 endpoint)", name, lf, name, rep)
+				}
+			}
+		}
+		rfRaw := strings.ToLower(strings.TrimSpace(r.RemoteFamily))
+		switch rfRaw {
+		case "", "ipv4", "ipv6", "dual":
+		default:
+			addErr("relays.%s.remote_family %q must be one of: ipv4, ipv6, dual", name, r.RemoteFamily)
+		}
+		rf := r.EffectiveRemoteFamily(ef)
+		if (ef == "ipv4" || ef == "ipv6") && (rfRaw == "ipv4" || rfRaw == "ipv6" || rfRaw == "dual") && rf != ef {
+			addErr("relays.%s.remote_family %q is incompatible with server.endpoint_family %q", name, rf, ef)
+		}
+		if srvAddr, err := netip.ParseAddr(ep); err == nil {
+			if srvAddr.Is4() && rf == "ipv6" {
+				addErr("relays.%s.remote_family is %q but server.endpoint %q is an IPv4 address", name, rf, ep)
+			}
+			if srvAddr.Is6() && rf == "ipv4" {
+				addErr("relays.%s.remote_family is %q but server.endpoint %q is an IPv6 address", name, rf, ep)
 			}
 		}
 		seenPorts := make(map[int]struct{}, len(r.Ports))
@@ -716,17 +816,18 @@ func (c *Config) Validate() error {
 
 // TemplateOptions controls values filled into the starter config rendered by `init`.
 type TemplateOptions struct {
-	Interface    string
-	Subnet       string
-	ListenPort   int
-	MTU          int
-	Endpoint     string
-	StateDir     string
-	AWGDir       string
-	Seed         string
-	Firewall     string
-	FirewallZone string
-	DDNSDomain   string
+	Interface      string
+	Subnet         string
+	ListenPort     int
+	MTU            int
+	Endpoint       string
+	EndpointFamily string
+	StateDir       string
+	AWGDir         string
+	Seed           string
+	Firewall       string
+	FirewallZone   string
+	DDNSDomain     string
 }
 
 // RenderTemplate produces a clean, commented starter TOML configuration.
@@ -746,6 +847,9 @@ func RenderTemplate(o TemplateOptions) string {
 	}
 	if o.Endpoint == "" {
 		o.Endpoint = "vpn.example.org"
+	}
+	if o.EndpointFamily == "" {
+		o.EndpointFamily = def.Server.EndpointFamily
 	}
 	if o.StateDir == "" {
 		o.StateDir = def.Server.StateDir
@@ -778,6 +882,7 @@ subnet = %q
 listen_port = %d
 mtu = %d
 endpoint = %q
+endpoint_family = %q        # Outer transport IP family of endpoint: "ipv4", "ipv6", or "dual" (also drives host DDNS)
 state_dir = %q
 awg_dir = %q
 # relay_state_file = ""     # Optional shared path for relays.json (useful when system ddns unit and non-root CLI share relay state)
@@ -809,9 +914,8 @@ jmax = 96
 enabled = %s
 provider = "duckdns"
 domains = %s
-# relay_domains = ["myhost-relay"]  # Optional DuckDNS subdomain(s) updated with active relay IPv4 (A record only)
+# relay_domains = ["myhost-relay"]  # Optional DuckDNS subdomain(s) updated with the active relay's IP(s) per listen_family
 # relay_default = "vps1"            # Optional default relay (auto-defaults when only one static relay exists)
-ip_family = "ipv6"          # "ipv6", "ipv4", or "dual"
 interface = ""              # Optional NIC filter (e.g. "eth0", "wlan0")
 prefer_stable_ipv6 = true   # Prefer non-temporary (non-privacy-extension) global IPv6
 refresh_interval = "1h"
@@ -839,15 +943,18 @@ enabled = false
 interface = ""              # e.g. "eth0" or "wlan0"
 token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
 
-# Optional external IPv4-to-IPv6 UDP relay VPS(es) for IPv4-only client networks:
+# Optional external UDP relay VPS(es) (supports IPv4/IPv6/dual-stack on both client and upstream sides):
 # [relays.vps1]
-# endpoint = "203.0.113.10"          # Public IPv4 (or hostname) clients connect to
+# endpoint = "203.0.113.10"          # Public IPv4, IPv6, or hostname clients connect to
+# endpoint_ipv6 = ""                 # Optional IPv6 address for static dual-stack relays
 # ports = [51820, 443]               # Outer UDP port(s) forwarded to [server].endpoint:listen_port (omit to reuse listen_port)
+# listen_family = "ipv4"             # Client-facing family: "ipv4" (default), "ipv6", or "dual"
+# remote_family = "ipv4"             # Upstream family (inherits server.endpoint_family; optional override when dual)
 # ssh = "root@2001:db8::1"           # Optional SSH target for awg-manager relay setup/diff vps1
 # ssh_port = 22
 # ssh_identity = ""                  # Optional SSH private key path (-i)
 # udp_timeout = 180
-# ddns_domains = []                  # Optional per-relay DuckDNS subdomain(s) (A record only)
+# ddns_domains = []                  # Optional per-relay DuckDNS subdomain(s)
 #
 # Optional on-demand hourly cloud backup relay (rotated via awg-manager relay rotate upcloud):
 # [relays.upcloud]
@@ -856,11 +963,13 @@ token = ""                  # e.g. "::a1b2:c3d4:e5f6:7890"
 # plan = "STARTER-1xCPU-1GB"
 # os = "Debian GNU/Linux 12 (Bookworm)"
 # ports = [51820, 443]
+# listen_family = "ipv4"             # Default "ipv4"; set "ipv6" or "dual" as needed
+# remote_family = "ipv4"             # Optional; inherits server.endpoint_family
 # ssh_public_key = "~/.ssh/id_ed25519.pub"
 # ssh_identity = "~/.ssh/id_ed25519"
 # disable_provider_firewall = true   # Disable UpCloud outer firewall (VM manages its own nftables)
 `,
-		o.Interface, o.Subnet, o.ListenPort, o.MTU, o.Endpoint, o.StateDir, o.AWGDir,
+		o.Interface, o.Subnet, o.ListenPort, o.MTU, o.Endpoint, o.EndpointFamily, o.StateDir, o.AWGDir,
 		o.Seed,
 		ddnsEnabled, ddnsDomains,
 		DefaultCredentialName, DefaultCredentialName, DefaultCredentialName, ddnsCredLine,

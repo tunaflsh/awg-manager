@@ -586,12 +586,14 @@ func resolveClientEndpoint(cfg *config.Config, relayName, endpointOverride strin
 			}
 		}
 		if r, ok := cfg.Relays[targetName]; ok {
-			if inst, hasInst := relaySt.Instances[targetName]; hasInst && strings.TrimSpace(inst.IPv4) != "" {
-				p := portOverride
-				if p == 0 {
-					p = r.EffectivePorts(cfg.Server.ListenPort)[0]
+			if _, hasInst := relaySt.Instances[targetName]; hasInst {
+				if epHost := relay.EffectiveEndpoint(cfg, relaySt, targetName); epHost != "" {
+					p := portOverride
+					if p == 0 {
+						p = r.EffectivePorts(cfg.Server.ListenPort)[0]
+					}
+					return net.JoinHostPort(epHost, strconv.Itoa(p)), nil
 				}
-				return net.JoinHostPort(strings.TrimSpace(inst.IPv4), strconv.Itoa(p)), nil
 			}
 		}
 		return cfg.ResolveRelayEndpoint(targetName, portOverride)

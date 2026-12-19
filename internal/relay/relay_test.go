@@ -40,9 +40,11 @@ func (f *fakeRunner) LookPath(file string) (string, error) { return "/usr/bin/" 
 
 func TestRenderFilesAndOptions(t *testing.T) {
 	files, err := RenderFiles(Options{
-		RemoteHost: "vpn.example.org",
-		RemotePort: 51820,
-		Ports:      []int{51820, 443},
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820, 443},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 	})
 	if err != nil {
 		t.Fatalf("RenderFiles failed: %v", err)
@@ -80,11 +82,13 @@ func TestRenderFilesAndOptions(t *testing.T) {
 		t.Errorf("unexpected ddns watch script: mode=%s content=%s", watch.Mode, watch.Content)
 	}
 
-	// Literal IPv6 remote host must be bracketed in realm config.
+	// Literal IPv6 remote host must be bracketed in realm config and skip dig in ddns watcher.
 	v6Files, err := RenderFiles(Options{
-		RemoteHost: "2001:db8::1",
-		RemotePort: 51820,
-		Ports:      []int{51820},
+		RemoteHost:   "2001:db8::1",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 	})
 	if err != nil {
 		t.Fatalf("RenderFiles IPv6 failed: %v", err)
@@ -92,11 +96,76 @@ func TestRenderFilesAndOptions(t *testing.T) {
 	if !strings.Contains(v6Files[0].Content, `remote = "[2001:db8::1]:51820"`) {
 		t.Fatalf("expected bracketed IPv6 remote, got:\n%s", v6Files[0].Content)
 	}
+	if strings.Contains(v6Files[2].Content, "dig ") {
+		t.Fatalf("literal IP remote should not run dig in ddns watcher:\n%s", v6Files[2].Content)
+	}
+
+	// IPv6-only listener -> IPv4-only remote.
+	v6ToV4, err := RenderFiles(Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{443},
+		ListenFamily: "ipv6",
+		RemoteFamily: "ipv4",
+	})
+	if err != nil {
+		t.Fatalf("RenderFiles v6->v4 failed: %v", err)
+	}
+	for _, want := range []string{`mode = "ipv4_only"`, `ipv6_only = true`, `listen = "[::]:443"`} {
+		if !strings.Contains(v6ToV4[0].Content, want) {
+			t.Errorf("v6->v4 realm config missing %q:\n%s", want, v6ToV4[0].Content)
+		}
+	}
+	if !strings.Contains(v6ToV4[2].Content, `FAMILY="ipv4"`) {
+		t.Errorf("v6->v4 ddns watcher missing FAMILY=\"ipv4\":\n%s", v6ToV4[2].Content)
+	}
+
+	// Dual-stack listener -> dual-stack remote.
+	dualFiles, err := RenderFiles(Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "dual",
+		RemoteFamily: "dual",
+	})
+	if err != nil {
+		t.Fatalf("RenderFiles dual->dual failed: %v", err)
+	}
+	for _, want := range []string{`mode = "ipv4_and_ipv6"`, `ipv6_only = false`, `listen = "[::]:51820"`} {
+		if !strings.Contains(dualFiles[0].Content, want) {
+			t.Errorf("dual->dual realm config missing %q:\n%s", want, dualFiles[0].Content)
+		}
+	}
+
+	// Omitting listen_family or remote_family defaults both to "ipv4".
+	defFam, err := (Options{RemoteHost: "vpn.example.org", RemotePort: 51820}).Validate()
+	if err != nil {
+		t.Fatalf("expected omitted families to default cleanly: %v", err)
+	}
+	if defFam.ListenFamily != "ipv4" || defFam.RemoteFamily != "ipv4" {
+		t.Fatalf("expected ipv4 defaults, got listen=%q remote=%q", defFam.ListenFamily, defFam.RemoteFamily)
+	}
+	// Literal-IP remote host mismatching RemoteFamily must fail validation.
+	if _, err := (Options{RemoteHost: "198.51.100.1", RemotePort: 51820, ListenFamily: "ipv4", RemoteFamily: "ipv6"}).Validate(); err == nil || !strings.Contains(err.Error(), "is an IPv4 address") {
+		t.Fatalf("expected IPv4/ipv6 remote_family mismatch error, got %v", err)
+	}
+	if _, err := (Options{RemoteHost: "2001:db8::1", RemotePort: 51820, ListenFamily: "ipv4", RemoteFamily: "ipv4"}).Validate(); err == nil || !strings.Contains(err.Error(), "is an IPv6 address") {
+		t.Fatalf("expected IPv6/ipv4 remote_family mismatch error, got %v", err)
+	}
+	// Dual RemoteFamily accepts either literal IPv4 or literal IPv6.
+	if _, err := (Options{RemoteHost: "198.51.100.1", RemotePort: 51820, ListenFamily: "dual", RemoteFamily: "dual"}).Validate(); err != nil {
+		t.Fatalf("dual remote_family with literal IPv4 failed: %v", err)
+	}
+	if _, err := (Options{RemoteHost: "2001:db8::1", RemotePort: 51820, ListenFamily: "dual", RemoteFamily: "dual"}).Validate(); err != nil {
+		t.Fatalf("dual remote_family with literal IPv6 failed: %v", err)
+	}
 
 	// Skipping firewall & ssh hardening omits those two files.
 	reduced, err := RenderFiles(Options{
 		RemoteHost:       "vpn.example.org",
 		RemotePort:       51820,
+		ListenFamily:     "ipv4",
+		RemoteFamily:     "ipv6",
 		SkipSSHHardening: true,
 		SkipFirewall:     true,
 	})
@@ -117,10 +186,12 @@ func TestSetupDryRunAndExecution(t *testing.T) {
 			SSHPort:     2222,
 		},
 		Relay: Options{
-			RemoteHost: "vpn.example.org",
-			RemotePort: 51820,
-			Ports:      []int{51820, 443},
-			SSHPort:    2222,
+			RemoteHost:   "vpn.example.org",
+			RemotePort:   51820,
+			Ports:        []int{51820, 443},
+			ListenFamily: "ipv4",
+			RemoteFamily: "ipv6",
+			SSHPort:      2222,
 		},
 		DryRun: true,
 	}
@@ -157,9 +228,11 @@ func TestSetupDryRunAndExecution(t *testing.T) {
 
 func TestDiffCleanAndDrifted(t *testing.T) {
 	relayOpts := Options{
-		RemoteHost: "vpn.example.org",
-		RemotePort: 51820,
-		Ports:      []int{51820, 443},
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820, 443},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 	}
 	desired, err := RenderFiles(relayOpts)
 	if err != nil {
@@ -175,7 +248,7 @@ func TestDiffCleanAndDrifted(t *testing.T) {
 	cleanOut.WriteString("SVC:realm.service:active\n")
 	cleanOut.WriteString("SVC:nftables.service:active\n")
 	cleanOut.WriteString("SVC:realm-ddns-watch.timer:active\n")
-	cleanOut.WriteString("RESOLVED_V6:2001:db8::cafe\n")
+	cleanOut.WriteString("RESOLVED_REMOTE:2001:db8::cafe\n")
 	cleanOut.WriteString("UDP_LISTEN:0.0.0.0:51820\n")
 	cleanOut.WriteString("UDP_LISTEN:0.0.0.0:443\n")
 
@@ -190,7 +263,7 @@ func TestDiffCleanAndDrifted(t *testing.T) {
 	if res.HasDrift {
 		t.Fatalf("expected no drift, got %+v", res)
 	}
-	if res.Live.RealmVersion != "Realm 2.9.6" || res.Live.ResolvedIPv6 != "2001:db8::cafe" {
+	if res.Live.RealmVersion != "Realm 2.9.6" || res.Live.ResolvedRemote != "2001:db8::cafe" {
 		t.Fatalf("unexpected live status: %+v", res.Live)
 	}
 
@@ -310,20 +383,24 @@ func cleanDiffOutputForTest(t *testing.T, opts Options) []byte {
 	b.WriteString("SVC:realm.service:active\n")
 	b.WriteString("SVC:nftables.service:active\n")
 	b.WriteString("SVC:realm-ddns-watch.timer:active\n")
-	b.WriteString("RESOLVED_V6:2001:db8::cafe\n")
+	b.WriteString("RESOLVED_REMOTE:2001:db8::cafe\n")
 	return []byte(b.String())
 }
 
 func TestRotateCutoverRollbackAndDown(t *testing.T) {
 	store := NewStateStore(filepath.Join(t.TempDir(), "relays.json"))
 	relayOpts := Options{
-		RemoteHost: "myhost.duckdns.org",
-		RemotePort: 51820,
-		Ports:      []int{51820, 443},
+		RemoteHost:   "myhost.duckdns.org",
+		RemotePort:   51820,
+		Ports:        []int{51820, 443},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 	}
 	rCfg := config.RelayConfig{
 		Provider:     "upcloud",
 		Zone:         "se-sto1",
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 		SSHPublicKey: "/tmp/id_ed25519.pub",
 		SSHIdentity:  "/tmp/id_ed25519",
 	}
@@ -429,8 +506,8 @@ func TestAutoDefaultRelayAndSilentSkipWhenEmpty(t *testing.T) {
 	cfgOneStatic := &config.Config{
 		DDNS: config.DDNSConfig{RelayDomains: []string{"myhost-relay"}},
 		Relays: map[string]config.RelayConfig{
-			"vps1":    {Endpoint: "203.0.113.10"},
-			"upcloud": {Provider: "upcloud", Zone: "se-sto1"},
+			"vps1":    {Endpoint: "203.0.113.10", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
+			"upcloud": {Provider: "upcloud", Zone: "se-sto1", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
 		},
 	}
 	if got := DefaultRelayName(cfgOneStatic); got != "vps1" {
@@ -445,7 +522,7 @@ func TestAutoDefaultRelayAndSilentSkipWhenEmpty(t *testing.T) {
 	cfgCloudOnly := &config.Config{
 		DDNS: config.DDNSConfig{RelayDomains: []string{"myhost-relay"}},
 		Relays: map[string]config.RelayConfig{
-			"upcloud": {Provider: "upcloud", Zone: "se-sto1"},
+			"upcloud": {Provider: "upcloud", Zone: "se-sto1", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
 		},
 	}
 	targets, err = ResolveDDNSTargets(cfgCloudOnly, &RuntimeState{})
@@ -457,12 +534,431 @@ func TestAutoDefaultRelayAndSilentSkipWhenEmpty(t *testing.T) {
 	cfgTwoStatic := &config.Config{
 		DDNS: config.DDNSConfig{RelayDomains: []string{"myhost-relay"}},
 		Relays: map[string]config.RelayConfig{
-			"vps1": {Endpoint: "203.0.113.10"},
-			"vps2": {Endpoint: "203.0.113.20"},
+			"vps1": {Endpoint: "203.0.113.10", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
+			"vps2": {Endpoint: "203.0.113.20", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
 		},
 	}
 	targets, err = ResolveDDNSTargets(cfgTwoStatic, &RuntimeState{})
 	if err != nil || len(targets) != 0 {
 		t.Fatalf("ResolveDDNSTargets ambiguous static = (%+v, %v), want empty nil err", targets, err)
+	}
+
+	// 4. IPv6-only and dual-stack relay DDNS resolution.
+	cfgFamilies := &config.Config{
+		DDNS: config.DDNSConfig{RelayDomains: []string{"myhost-relay"}, RelayDefault: "dual1"},
+		Relays: map[string]config.RelayConfig{
+			"dual1": {
+				Endpoint:     "203.0.113.10",
+				EndpointIPv6: "2001:db8::10",
+				ListenFamily: "dual",
+				RemoteFamily: "ipv6",
+			},
+			"v6only": {
+				Endpoint:     "2001:db8::60",
+				ListenFamily: "ipv6",
+				RemoteFamily: "ipv4",
+				DDNSDomains:  []string{"myhost-v6"},
+			},
+		},
+	}
+	targets, err = ResolveDDNSTargets(cfgFamilies, &RuntimeState{})
+	if err != nil || len(targets) != 2 {
+		t.Fatalf("ResolveDDNSTargets families = (%+v, %v), want 2 targets", targets, err)
+	}
+	if targets[0].IPv4 != "203.0.113.10" || targets[0].IPv6 != "2001:db8::10" {
+		t.Fatalf("dual target = %+v", targets[0])
+	}
+	if targets[1].IPv4 != "" || targets[1].IPv6 != "2001:db8::60" {
+		t.Fatalf("v6only target = %+v", targets[1])
+	}
+
+	// 5. Running cloud relay missing the IP required by its listen_family must error (not silently skip).
+	cfgCloudV4 := &config.Config{
+		DDNS: config.DDNSConfig{RelayDomains: []string{"myhost-relay"}},
+		Relays: map[string]config.RelayConfig{
+			"upcloud": {Provider: "upcloud", Zone: "se-sto1", ListenFamily: "ipv4", RemoteFamily: "ipv6"},
+		},
+	}
+	stRunningV6Only := &RuntimeState{
+		ActiveRelay: "upcloud",
+		Instances: map[string]ManagedInstance{
+			"upcloud": {Name: "upcloud", Provider: "upcloud", ServerID: "u1", IPv6: "2001:db8::1"},
+		},
+	}
+	if _, err := ResolveDDNSTargets(cfgCloudV4, stRunningV6Only); err == nil || !strings.Contains(err.Error(), "running but has no ipv4 address") {
+		t.Fatalf("expected error for running cloud relay missing ipv4 on relay_domains, got %v", err)
+	}
+
+	cfgCloudPerRelay := &config.Config{
+		Relays: map[string]config.RelayConfig{
+			"upcloud": {Provider: "upcloud", Zone: "se-sto1", ListenFamily: "ipv6", RemoteFamily: "ipv4", DDNSDomains: []string{"myhost-uc"}},
+		},
+	}
+	stRunningV4Only := &RuntimeState{
+		Instances: map[string]ManagedInstance{
+			"upcloud": {Name: "upcloud", Provider: "upcloud", ServerID: "u2", IPv4: "203.0.113.5"},
+		},
+	}
+	if _, err := ResolveDDNSTargets(cfgCloudPerRelay, stRunningV4Only); err == nil || !strings.Contains(err.Error(), "running but has no ipv6 address") {
+		t.Fatalf("expected error for running cloud relay missing ipv6 on per-relay ddns_domains, got %v", err)
+	}
+	// Stopped cloud relay with per-relay ddns_domains still silently skips.
+	if got, err := ResolveDDNSTargets(cfgCloudPerRelay, &RuntimeState{}); err != nil || len(got) != 0 {
+		t.Fatalf("expected stopped cloud relay to silently skip, got (%+v, %v)", got, err)
+	}
+}
+
+func TestDiffDualResolvedRemoteAndSetupSkipFirewall(t *testing.T) {
+	dualOpts := Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "dual",
+		RemoteFamily: "dual",
+	}
+	files, err := RenderFiles(dualOpts)
+	if err != nil {
+		t.Fatalf("RenderFiles dual failed: %v", err)
+	}
+	var watchScript string
+	for _, f := range files {
+		if f.Path == "/usr/local/sbin/realm-ddns-watch.sh" {
+			watchScript = f.Content
+			break
+		}
+	}
+	for _, want := range []string{`FAMILY="dual"`, `V6=$(resolve_record AAAA`, `V4=$(resolve_record A`, `CURRENT="${V6}|${V4}"`} {
+		if !strings.Contains(watchScript, want) {
+			t.Errorf("dual ddns watch script missing %q:\n%s", want, watchScript)
+		}
+	}
+
+	var out strings.Builder
+	for _, f := range files {
+		fmt.Fprintf(&out, "FILE_OK:%s:%s\n", f.Path, base64.StdEncoding.EncodeToString([]byte(f.Content)))
+	}
+	out.WriteString("REALM_VER:Realm 2.9.6\n")
+	out.WriteString("SVC:realm.service:active\n")
+	out.WriteString("SVC:nftables.service:active\n")
+	out.WriteString("SVC:realm-ddns-watch.timer:active\n")
+	out.WriteString("RESOLVED_REMOTE:2001:db8::1|198.51.100.1\n")
+
+	runner := &fakeRunner{out: []byte(out.String())}
+	res, err := Diff(context.Background(), runner, DiffOptions{
+		Target: TargetOptions{SSHTarget: "root@2001:db8::10"},
+		Relay:  dualOpts,
+	})
+	if err != nil {
+		t.Fatalf("Diff dual failed: %v", err)
+	}
+	if res.HasDrift || res.Live.ResolvedRemote != "2001:db8::1|198.51.100.1" {
+		t.Fatalf("unexpected dual diff result: hasDrift=%v live=%+v", res.HasDrift, res.Live)
+	}
+
+	// BuildSetupPayload omits nftables.service from systemctl is-active when SkipFirewall is true.
+	payloadNoFW, _, err := BuildSetupPayload(Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		ListenFamily: "dual",
+		RemoteFamily: "dual",
+		SkipFirewall: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildSetupPayload SkipFirewall failed: %v", err)
+	}
+	if strings.Contains(payloadNoFW, "nftables.service") {
+		t.Fatalf("BuildSetupPayload with SkipFirewall should not reference nftables.service:\n%s", payloadNoFW)
+	}
+	payloadWithFW, _, err := BuildSetupPayload(dualOpts)
+	if err != nil {
+		t.Fatalf("BuildSetupPayload with firewall failed: %v", err)
+	}
+	if !strings.Contains(payloadWithFW, "systemctl is-active realm.service nftables.service realm-ddns-watch.timer") {
+		t.Fatalf("BuildSetupPayload without SkipFirewall missing nftables.service check")
+	}
+}
+
+func TestEffectiveEndpointAndSSHTargetFamilies(t *testing.T) {
+	cfg := &config.Config{
+		Relays: map[string]config.RelayConfig{
+			"v6both": {
+				Endpoint:     "203.0.113.10",
+				EndpointIPv6: "2001:db8::10",
+				ListenFamily: "ipv6",
+				RemoteFamily: "ipv4",
+			},
+			"v6only": {
+				EndpointIPv6: "2001:db8::99",
+				ListenFamily: "ipv6",
+				RemoteFamily: "ipv4",
+			},
+			"dual1": {
+				Endpoint:     "203.0.113.20",
+				EndpointIPv6: "2001:db8::20",
+				ListenFamily: "dual",
+				RemoteFamily: "ipv6",
+				SSH:          "ops@2001:db8::20",
+			},
+			"cloudv6": {
+				Provider:     "upcloud",
+				ListenFamily: "ipv6",
+				RemoteFamily: "ipv6",
+			},
+			"clouddual": {
+				Provider:     "upcloud",
+				ListenFamily: "dual",
+				RemoteFamily: "dual",
+			},
+		},
+	}
+	st := &RuntimeState{
+		Instances: map[string]ManagedInstance{
+			"cloudv6": {
+				Name:     "cloudv6",
+				Provider: "upcloud",
+				ServerID: "id-v6",
+				IPv4:     "198.51.100.10",
+				IPv6:     "2001:db8::100",
+			},
+			"clouddual": {
+				Name:     "clouddual",
+				Provider: "upcloud",
+				ServerID: "id-dual",
+				IPv4:     "198.51.100.20",
+				IPv6:     "2001:db8::200",
+			},
+		},
+	}
+
+	if got := EffectiveEndpoint(cfg, st, "v6both"); got != "2001:db8::10" {
+		t.Errorf("EffectiveEndpoint(v6both) = %q, want 2001:db8::10", got)
+	}
+	if got := EffectiveSSHTarget(cfg, st, "v6both"); got != "root@203.0.113.10" {
+		t.Errorf("EffectiveSSHTarget(v6both) = %q, want root@203.0.113.10", got)
+	}
+	if got := EffectiveEndpoint(cfg, st, "v6only"); got != "2001:db8::99" {
+		t.Errorf("EffectiveEndpoint(v6only) = %q, want 2001:db8::99", got)
+	}
+	if got := EffectiveSSHTarget(cfg, st, "v6only"); got != "root@2001:db8::99" {
+		t.Errorf("EffectiveSSHTarget(v6only) = %q, want root@2001:db8::99", got)
+	}
+	if got := EffectiveEndpoint(cfg, st, "dual1"); got != "203.0.113.20" {
+		t.Errorf("EffectiveEndpoint(dual1) = %q, want 203.0.113.20", got)
+	}
+	if got := EffectiveSSHTarget(cfg, st, "dual1"); got != "ops@2001:db8::20" {
+		t.Errorf("EffectiveSSHTarget(dual1) = %q, want ops@2001:db8::20", got)
+	}
+	if got := EffectiveEndpoint(cfg, st, "cloudv6"); got != "2001:db8::100" {
+		t.Errorf("EffectiveEndpoint(cloudv6) = %q, want 2001:db8::100", got)
+	}
+	if got := EffectiveSSHTarget(cfg, st, "cloudv6"); got != "root@2001:db8::100" {
+		t.Errorf("EffectiveSSHTarget(cloudv6) = %q, want root@2001:db8::100", got)
+	}
+	if got := EffectiveEndpoint(cfg, st, "clouddual"); got != "198.51.100.20" {
+		t.Errorf("EffectiveEndpoint(clouddual) = %q, want 198.51.100.20", got)
+	}
+	if got := EffectiveSSHTarget(cfg, st, "clouddual"); got != "root@2001:db8::200" {
+		t.Errorf("EffectiveSSHTarget(clouddual) = %q, want root@2001:db8::200", got)
+	}
+}
+
+func TestRotateStaticAndIPv6DualAndMissingFamilyRollback(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "relays.json"))
+
+	// 1. Static relay rotation respects validatedRelay.ListenFamily override (dry-run and live).
+	staticCfg := config.RelayConfig{
+		Endpoint:     "203.0.113.10",
+		EndpointIPv6: "2001:db8::10",
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
+	}
+	staticDry, err := Rotate(context.Background(), &fakeRunner{}, RotateOptions{
+		RelayName: "vps1",
+		RelayCfg:  staticCfg,
+		RelayOpts: Options{
+			RemoteHost:   "vpn.example.org",
+			RemotePort:   51820,
+			ListenFamily: "ipv6", // override
+			RemoteFamily: "ipv6",
+		},
+		StateStore: store,
+		DryRun:     true,
+	})
+	if err != nil {
+		t.Fatalf("static dry-run Rotate failed: %v", err)
+	}
+	if staticDry.ActiveEndpoint != "2001:db8::10" {
+		t.Fatalf("static dry-run with ipv6 override ActiveEndpoint = %q, want 2001:db8::10", staticDry.ActiveEndpoint)
+	}
+
+	staticLive, err := Rotate(context.Background(), &fakeRunner{}, RotateOptions{
+		RelayName: "vps1",
+		RelayCfg:  staticCfg,
+		RelayOpts: Options{
+			RemoteHost:   "vpn.example.org",
+			RemotePort:   51820,
+			ListenFamily: "ipv4",
+			RemoteFamily: "ipv6",
+		},
+		StateStore: store,
+	})
+	if err != nil {
+		t.Fatalf("static live Rotate failed: %v", err)
+	}
+	if staticLive.ActiveEndpoint != "203.0.113.10" {
+		t.Fatalf("static live ActiveEndpoint = %q, want 203.0.113.10", staticLive.ActiveEndpoint)
+	}
+	st, err := store.Load()
+	if err != nil || st.ActiveRelay != "vps1" {
+		t.Fatalf("static Rotate did not persist active_relay: st=%+v err=%v", st, err)
+	}
+
+	// 2. Cloud IPv6-only rotation + dry-run step formatting.
+	v6Opts := Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "ipv6",
+		RemoteFamily: "ipv4",
+	}
+	cloudCfg := config.RelayConfig{
+		Provider:     "upcloud",
+		Zone:         "se-sto1",
+		ListenFamily: "ipv6",
+		RemoteFamily: "ipv4",
+		SSHPublicKey: "/tmp/id_ed25519.pub",
+		SSHIdentity:  "/tmp/id_ed25519",
+	}
+	dryRes, err := Rotate(context.Background(), &fakeRunner{}, RotateOptions{
+		RelayName:  "ucv6",
+		RelayCfg:   cloudCfg,
+		RelayOpts:  v6Opts,
+		StateStore: store,
+		DryRun:     true,
+		Provider:   &fakeCloudProvider{},
+	})
+	if err != nil {
+		t.Fatalf("cloud v6 dry-run failed: %v", err)
+	}
+	joinedDry := strings.Join(dryRes.PlannedSteps, "\n")
+	if !strings.Contains(joinedDry, "root@<NEW_IP>") || !strings.Contains(joinedDry, "family=v6->v4") {
+		t.Fatalf("unexpected cloud dry-run steps:\n%s", joinedDry)
+	}
+
+	runnerV6 := &fakeRunner{out: cleanDiffOutputForTest(t, v6Opts)}
+	provV6 := &fakeCloudProvider{
+		nextInst: ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "v6-uuid-1",
+			Zone:     "se-sto1",
+			IPv6:     "2001:db8::66",
+		},
+	}
+	v6Res, err := Rotate(context.Background(), runnerV6, RotateOptions{
+		RelayName:       "ucv6",
+		RelayCfg:        cloudCfg,
+		RelayOpts:       v6Opts,
+		StateStore:      store,
+		SSHWaitTimeout:  time.Second,
+		SSHWaitInterval: time.Millisecond,
+		Provider:        provV6,
+	})
+	if err != nil {
+		t.Fatalf("cloud v6 Rotate failed: %v", err)
+	}
+	if v6Res.ActiveEndpoint != "2001:db8::66" {
+		t.Fatalf("cloud v6 ActiveEndpoint = %q, want 2001:db8::66", v6Res.ActiveEndpoint)
+	}
+
+	// 3. Cloud dual-stack rotation succeeds and replaces previous IPv6-only VM.
+	dualOpts := Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "dual",
+		RemoteFamily: "dual",
+	}
+	runnerDual := &fakeRunner{out: cleanDiffOutputForTest(t, dualOpts)}
+	provDual := &fakeCloudProvider{
+		nextInst: ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "dual-uuid-2",
+			Zone:     "fi-hel1",
+			IPv4:     "198.51.100.40",
+			IPv6:     "2001:db8::40",
+		},
+	}
+	dualRes, err := Rotate(context.Background(), runnerDual, RotateOptions{
+		RelayName:       "ucv6",
+		RelayCfg:        cloudCfg,
+		RelayOpts:       dualOpts,
+		StateStore:      store,
+		SSHWaitTimeout:  time.Second,
+		SSHWaitInterval: time.Millisecond,
+		Provider:        provDual,
+	})
+	if err != nil {
+		t.Fatalf("cloud dual Rotate failed: %v", err)
+	}
+	if dualRes.ActiveEndpoint != "198.51.100.40" || !dualRes.PreviousDeleted {
+		t.Fatalf("unexpected cloud dual Rotate result: %+v", dualRes)
+	}
+	if len(provDual.deleted) != 1 || provDual.deleted[0] != "v6-uuid-1" {
+		t.Fatalf("expected previous v6-uuid-1 deleted, got %v", provDual.deleted)
+	}
+
+	// 4. Created VM missing IPv4 when listen_family="ipv4" must fail and roll back (not fall back to IPv6).
+	v4Opts := Options{
+		RemoteHost:   "vpn.example.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
+	}
+	provMissingV4 := &fakeCloudProvider{
+		nextInst: ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "bad-no-v4",
+			Zone:     "se-sto1",
+			IPv6:     "2001:db8::bad",
+		},
+	}
+	if _, err := Rotate(context.Background(), &fakeRunner{out: cleanDiffOutputForTest(t, v4Opts)}, RotateOptions{
+		RelayName:  "ucv6",
+		RelayCfg:   cloudCfg,
+		RelayOpts:  v4Opts,
+		StateStore: store,
+		Provider:   provMissingV4,
+	}); err == nil || !strings.Contains(err.Error(), "no public IPv4") {
+		t.Fatalf("expected failure when created VM lacks IPv4, got %v", err)
+	}
+	if len(provMissingV4.deleted) != 1 || provMissingV4.deleted[0] != "bad-no-v4" {
+		t.Fatalf("expected bad-no-v4 rolled back, got %v", provMissingV4.deleted)
+	}
+	st, err = store.Load()
+	if err != nil || st.Instances["ucv6"].ServerID != "dual-uuid-2" {
+		t.Fatalf("failed VM corrupted existing state: %+v err=%v", st, err)
+	}
+
+	// 5. Created VM missing IPv6 when listen_family="ipv6" must fail and roll back.
+	provMissingV6 := &fakeCloudProvider{
+		nextInst: ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "bad-no-v6",
+			Zone:     "se-sto1",
+			IPv4:     "198.51.100.99",
+		},
+	}
+	if _, err := Rotate(context.Background(), runnerV6, RotateOptions{
+		RelayName:  "ucv6",
+		RelayCfg:   cloudCfg,
+		RelayOpts:  v6Opts,
+		StateStore: store,
+		Provider:   provMissingV6,
+	}); err == nil || !strings.Contains(err.Error(), "no public IPv6") {
+		t.Fatalf("expected failure when created VM lacks IPv6, got %v", err)
+	}
+	if len(provMissingV6.deleted) != 1 || provMissingV6.deleted[0] != "bad-no-v6" {
+		t.Fatalf("expected bad-no-v6 rolled back, got %v", provMissingV6.deleted)
 	}
 }

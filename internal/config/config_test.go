@@ -47,6 +47,11 @@ seed = "deadbeef"
 			wantSub: "without port",
 		},
 		{
+			name:    "server bracketed ipv6",
+			toml:    "[server]\nendpoint = \"[2001:db8::1]\"\n[obfuscation]\nseed = \"abc\"\n",
+			wantSub: "without brackets",
+		},
+		{
 			name:    "invalid subnet prefix",
 			toml:    "[server]\nendpoint = \"vpn.example.org\"\nsubnet = \"10.0.0.0/31\"\n[obfuscation]\nseed = \"deadbeef\"\n",
 			wantSub: "between /8 and /30",
@@ -119,6 +124,7 @@ func TestParseValidDDNSAndIPv6Token(t *testing.T) {
 	raw := `
 [server]
 endpoint = "2001:db8::1"
+endpoint_family = "dual"
 subnet = "10.20.0.0/24"
 listen_port = 51999
 
@@ -128,7 +134,6 @@ seed = "abcdef"
 [ddns]
 enabled = true
 domains = ["host1", "host2"]
-ip_family = "dual"
 [ddns.token]
 credential = "awg-manager.ddns-token"
 
@@ -173,6 +178,7 @@ func TestParseRelaysAndValidation(t *testing.T) {
 	raw := `
 [server]
 endpoint = "vpn.example.org"
+endpoint_family = "ipv6"
 listen_port = 51820
 
 [obfuscation]
@@ -181,12 +187,16 @@ seed = "abcdef"
 [relays.vps1]
 endpoint = "203.0.113.10"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh = "root@2001:db8::10"
 ssh_port = 22
 udp_timeout = 180
 
 [relays.backup]
 endpoint = "relay2.example.org"
+listen_family = "ipv4"
+remote_family = "ipv6"
 `
 	cfg, err := Parse([]byte(raw))
 	if err != nil {
@@ -224,6 +234,15 @@ endpoint = "relay2.example.org"
 		{"unsupported provider", "[relays.r1]\nprovider = \"bogus\"\n", "unsupported"},
 		{"reserved relay name active", "[relays.active]\nendpoint = \"203.0.113.4\"\n", "reserved name"},
 		{"reserved relay name ddns", "[relays.ddns]\nendpoint = \"203.0.113.4\"\n", "reserved name"},
+		{"bad listen_family", "[relays.r1]\nendpoint = \"203.0.113.4\"\nlisten_family = \"ipv5\"\n", "listen_family"},
+		{"bad remote_family", "[relays.r1]\nendpoint = \"203.0.113.4\"\nremote_family = \"ipv5\"\n", "remote_family"},
+		{"bad endpoint_ipv6", "[relays.r1]\nendpoint = \"203.0.113.4\"\nendpoint_ipv6 = \"203.0.113.5\"\nlisten_family = \"dual\"\n", "endpoint_ipv6"},
+		{"relay bracketed ipv6", "[relays.r1]\nendpoint = \"[2001:db8::4]\"\nlisten_family = \"ipv6\"\n", "without brackets"},
+		{"ipv4 listen_family with ipv6 endpoint", "[relays.r1]\nendpoint = \"2001:db8::4\"\nlisten_family = \"ipv4\"\n", "is an IPv6 address"},
+		{"ipv4 listen_family with only endpoint_ipv6", "[relays.r1]\nendpoint_ipv6 = \"2001:db8::4\"\nlisten_family = \"ipv4\"\n", "only endpoint_ipv6"},
+		{"ipv6 listen_family with ipv4 endpoint only", "[relays.r1]\nendpoint = \"203.0.113.4\"\nlisten_family = \"ipv6\"\n", "is an IPv4 address"},
+		{"incompatible remote_family vs server.endpoint_family", "[relays.r1]\nendpoint = \"203.0.113.4\"\nremote_family = \"ipv6\"\n", "incompatible with server.endpoint_family"},
+		{"removed ddns.ip_family rejected", "[ddns]\nip_family = \"ipv6\"\n", "unknown config key"},
 		{"unknown relay_default", "[ddns]\nrelay_default = \"missing\"\n", "does not match"},
 		{"duplicate h overrides", "h1 = 100\nh2 = 100\n", "duplicates"},
 	}
@@ -241,6 +260,7 @@ func TestParseCloudRelayAndRelayDDNS(t *testing.T) {
 	raw := `
 [server]
 endpoint = "myhost.duckdns.org"
+endpoint_family = "ipv6"
 listen_port = 51820
 
 [obfuscation]
@@ -257,12 +277,16 @@ env = "DUCKDNS_TOKEN"
 [relays.vps1]
 endpoint = "203.0.113.10"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh = "root@2001:db8::10"
 
 [relays.upcloud]
 provider = "upcloud"
 zone = "se-sto1"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh_identity = "/home/user/.ssh/id_ed25519"
 `
 	cfg, err := Parse([]byte(raw))
@@ -285,5 +309,148 @@ ssh_identity = "/home/user/.ssh/id_ed25519"
 	t.Setenv(EnvRelayStatePath, "/tmp/custom-relays.json")
 	if got := cfg.ResolveRelayStatePath(); got != "/tmp/custom-relays.json" {
 		t.Fatalf("ResolveRelayStatePath = %q", got)
+	}
+
+	// Verify IPv6-only and dual-stack relay family configs and literal-IP mismatch rejection.
+	v6Relay := `
+[server]
+endpoint = "198.51.100.1"
+[obfuscation]
+seed = "abcdef"
+[relays.v6in]
+endpoint_ipv6 = "2001:db8::99"
+listen_family = "ipv6"
+remote_family = "ipv4"
+`
+	cfgV6, err := Parse([]byte(v6Relay))
+	if err != nil {
+		t.Fatalf("v6->v4 relay config failed: %v", err)
+	}
+	if ep, err := cfgV6.ResolveRelayEndpoint("v6in", 0); err != nil || ep != "[2001:db8::99]:51820" {
+		t.Fatalf("ResolveRelayEndpoint v6in = (%q, %v)", ep, err)
+	}
+	mismatch := `
+[server]
+endpoint = "198.51.100.1"
+endpoint_family = "ipv4"
+[obfuscation]
+seed = "abcdef"
+[relays.bad]
+endpoint = "203.0.113.10"
+listen_family = "ipv4"
+remote_family = "ipv6"
+`
+	if _, err := Parse([]byte(mismatch)); err == nil || !strings.Contains(err.Error(), "is an IPv4 address") {
+		t.Fatalf("expected IPv4/ipv6 remote_family mismatch error, got %v", err)
+	}
+
+	// Literal IP mismatch on server.endpoint vs server.endpoint_family.
+	srvMismatch := `
+[server]
+endpoint = "2001:db8::1"
+[obfuscation]
+seed = "abcdef"
+`
+	if _, err := Parse([]byte(srvMismatch)); err == nil || !strings.Contains(err.Error(), "server.endpoint_family") {
+		t.Fatalf("expected server.endpoint_family ipv4 vs IPv6 mismatch error, got %v", err)
+	}
+	srvMismatchV4 := `
+[server]
+endpoint = "198.51.100.1"
+endpoint_family = "ipv6"
+[obfuscation]
+seed = "abcdef"
+`
+	if _, err := Parse([]byte(srvMismatchV4)); err == nil || !strings.Contains(err.Error(), "server.endpoint_family") {
+		t.Fatalf("expected server.endpoint_family ipv6 vs IPv4 mismatch error, got %v", err)
+	}
+
+	// Defaults: server.endpoint_family = "ipv4", relay listen_family = "ipv4", remote_family inherits server.endpoint_family.
+	defaultsRaw := `
+[server]
+endpoint = "vpn.example.org"
+[obfuscation]
+seed = "abcdef"
+[relays.def]
+endpoint = "203.0.113.10"
+`
+	defCfg, err := Parse([]byte(defaultsRaw))
+	if err != nil {
+		t.Fatalf("defaults config failed: %v", err)
+	}
+	if defCfg.Server.EffectiveEndpointFamily() != "ipv4" {
+		t.Fatalf("default endpoint_family = %q, want ipv4", defCfg.Server.EffectiveEndpointFamily())
+	}
+	if defCfg.Relays["def"].EffectiveListenFamily() != "ipv4" || defCfg.Relays["def"].EffectiveRemoteFamily(defCfg.Server.EffectiveEndpointFamily()) != "ipv4" {
+		t.Fatalf("unexpected default relay families: %+v", defCfg.Relays["def"])
+	}
+
+	// Dual server.endpoint_family allows narrowing remote_family per relay.
+	narrowRaw := `
+[server]
+endpoint = "vpn.example.org"
+endpoint_family = "dual"
+[obfuscation]
+seed = "abcdef"
+[relays.inh]
+endpoint = "203.0.113.10"
+[relays.nar]
+endpoint = "203.0.113.11"
+remote_family = "ipv6"
+`
+	narrowCfg, err := Parse([]byte(narrowRaw))
+	if err != nil {
+		t.Fatalf("dual narrowing config failed: %v", err)
+	}
+	if got := narrowCfg.Relays["inh"].EffectiveRemoteFamily(narrowCfg.Server.EffectiveEndpointFamily()); got != "dual" {
+		t.Fatalf("inh EffectiveRemoteFamily = %q, want dual", got)
+	}
+	if got := narrowCfg.Relays["nar"].EffectiveRemoteFamily(narrowCfg.Server.EffectiveEndpointFamily()); got != "ipv6" {
+		t.Fatalf("nar EffectiveRemoteFamily = %q, want ipv6", got)
+	}
+
+	// Case-insensitive provider name and ResolveRelayEndpoint on dual/ipv6 relays.
+	mixedCfgRaw := `
+[server]
+endpoint = "vpn.example.org"
+endpoint_family = "dual"
+listen_port = 51820
+[obfuscation]
+seed = "abcdef"
+[relays.uc_mixed]
+provider = "UpCloud"
+zone = "se-sto1"
+listen_family = "dual"
+remote_family = "ipv6"
+[relays.dual1]
+endpoint = "203.0.113.10"
+endpoint_ipv6 = "2001:db8::10"
+listen_family = "dual"
+remote_family = "ipv6"
+[relays.v6pref]
+endpoint = "203.0.113.20"
+endpoint_ipv6 = "2001:db8::20"
+listen_family = "ipv6"
+remote_family = "ipv6"
+[relays.v6lit]
+endpoint = "2001:db8::60"
+listen_family = "ipv6"
+remote_family = "ipv6"
+`
+	mixedCfg, err := Parse([]byte(mixedCfgRaw))
+	if err != nil {
+		t.Fatalf("mixed provider & dual/ipv6 config failed: %v", err)
+	}
+	if got := mixedCfg.Relays["uc_mixed"].EffectivePlan(); got != "STARTER-1xCPU-1GB" {
+		t.Fatalf("uc_mixed EffectivePlan = %q", got)
+	}
+	if ep, err := mixedCfg.ResolveRelayEndpoint("dual1", 0); err != nil || ep != "203.0.113.10:51820" {
+		t.Fatalf("ResolveRelayEndpoint dual1 = (%q, %v)", ep, err)
+	}
+	if ep, err := mixedCfg.ResolveRelayEndpoint("v6pref", 443); err != nil || ep != "[2001:db8::20]:443" {
+		t.Fatalf("ResolveRelayEndpoint v6pref = (%q, %v)", ep, err)
+	}
+	if ep, err := mixedCfg.ResolveRelayEndpoint("v6lit", 0); err != nil || ep != "[2001:db8::60]:51820" {
+		t.Fatalf("ResolveRelayEndpoint v6lit = (%q, %v)", ep, err)
 	}
 }

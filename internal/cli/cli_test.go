@@ -77,7 +77,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// 2. init creates a valid config.toml.
-	out, err = runCLI(t, "init", "--config", cfgPath, "--endpoint", "vpn.example.test", "--state-dir", stateDir, "--awg-dir", awgDir, "--ddns-domain", "myhost")
+	out, err = runCLI(t, "init", "--config", cfgPath, "--endpoint", "vpn.example.test", "--endpoint-family", "ipv6", "--state-dir", stateDir, "--awg-dir", awgDir, "--ddns-domain", "myhost")
 	if err != nil || !strings.Contains(out, cfgPath) {
 		t.Fatalf("init failed: out=%q err=%v", out, err)
 	}
@@ -148,6 +148,8 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 [relays.vps1]
 endpoint = "203.0.113.10"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh = "root@2001:db8::10"
 `
 	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -270,6 +272,7 @@ subnet = "10.9.0.0/24"
 listen_port = 51820
 mtu = 1280
 endpoint = "myhost.duckdns.org"
+endpoint_family = "ipv6"
 state_dir = %q
 awg_dir = %q
 relay_state_file = %q
@@ -283,19 +286,22 @@ provider = "duckdns"
 domains = ["myhost"]
 relay_domains = ["myhost-relay"]
 relay_default = "vps1"
-ip_family = "ipv6"
 [ddns.token]
 env = "TEST_CLI_DUCKDNS_TOKEN"
 
 [relays.vps1]
 endpoint = "203.0.113.10"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh = "root@2001:db8::10"
 
 [relays.upcloud]
 provider = "upcloud"
 zone = "se-sto1"
 ports = [51820, 443]
+listen_family = "ipv4"
+remote_family = "ipv6"
 ssh_public_key = "/tmp/id_ed25519.pub"
 ssh_identity = "/tmp/id_ed25519"
 `, stateDir, awgDir, relayStatePath)
@@ -305,9 +311,11 @@ ssh_identity = "/tmp/id_ed25519"
 	}
 
 	desiredFiles, err := relay.RenderFiles(relay.Options{
-		RemoteHost: "myhost.duckdns.org",
-		RemotePort: 51820,
-		Ports:      []int{51820, 443},
+		RemoteHost:   "myhost.duckdns.org",
+		RemotePort:   51820,
+		Ports:        []int{51820, 443},
+		ListenFamily: "ipv4",
+		RemoteFamily: "ipv6",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -399,5 +407,214 @@ ssh_identity = "/tmp/id_ed25519"
 	}
 	if last := ddnsProv.reqs[len(ddnsProv.reqs)-1]; last.IPv4 != "203.0.113.10" {
 		t.Fatalf("expected fallback ddns publish to 203.0.113.10, got %+v", last)
+	}
+}
+
+func TestCLIRelayFamiliesUseLsAndAdhocSSH(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.toml")
+	stateDir := filepath.Join(tmp, "state")
+	awgDir := filepath.Join(tmp, "awg")
+	relayStatePath := filepath.Join(tmp, "relays.json")
+	t.Setenv("TEST_CLI_FAM_TOK", "cli-fam-secret")
+
+	cfgContent := fmt.Sprintf(`[server]
+interface = "awg0"
+subnet = "10.9.0.0/24"
+listen_port = 51820
+mtu = 1280
+endpoint = "myhost.duckdns.org"
+endpoint_family = "dual"
+state_dir = %q
+awg_dir = %q
+relay_state_file = %q
+
+[obfuscation]
+seed = "0123456789abcdef0123456789abcdef"
+
+[ddns]
+enabled = true
+provider = "duckdns"
+domains = ["myhost"]
+relay_domains = ["myhost-relay"]
+relay_default = "dual1"
+[ddns.token]
+env = "TEST_CLI_FAM_TOK"
+
+[relays.dual1]
+endpoint = "203.0.113.10"
+endpoint_ipv6 = "2001:db8::10"
+ports = [51820, 443]
+listen_family = "dual"
+remote_family = "ipv6"
+ssh = "root@2001:db8::10"
+
+[relays.v6only]
+endpoint_ipv6 = "2001:db8::99"
+ports = [51820]
+listen_family = "ipv6"
+remote_family = "ipv4"
+ddns_domains = ["myhost-v6"]
+
+[relays.upcloud]
+provider = "upcloud"
+zone = "se-sto1"
+ports = [51820]
+listen_family = "ipv4"
+remote_family = "ipv6"
+ssh_public_key = "/tmp/id_ed25519.pub"
+ssh_identity = "/tmp/id_ed25519"
+`, stateDir, awgDir, relayStatePath)
+
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	desiredV6, err := relay.RenderFiles(relay.Options{
+		RemoteHost:   "myhost.duckdns.org",
+		RemotePort:   51820,
+		Ports:        []int{51820},
+		ListenFamily: "ipv6",
+		RemoteFamily: "ipv6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diffOutV6 strings.Builder
+	for _, f := range desiredV6 {
+		fmt.Fprintf(&diffOutV6, "FILE_OK:%s:%s\n", f.Path, base64.StdEncoding.EncodeToString([]byte(f.Content)))
+	}
+	diffOutV6.WriteString("REALM_VER:Realm 2.9.6\nSVC:realm.service:active\nSVC:nftables.service:active\nSVC:realm-ddns-watch.timer:active\n")
+
+	ddnsProv := &fakeDDNSProvider{}
+	cloudProv := &fakeCLICloudProvider{
+		inst: relay.ManagedInstance{
+			Provider: "upcloud",
+			ServerID: "uc-v6-1",
+			IPv4:     "198.51.100.50",
+			IPv6:     "2001:db8::50",
+		},
+	}
+
+	exec := func(args ...string) (string, error) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+			Runner:        cleanDiffRunner{diffOut: []byte(diffOutV6.String())},
+			Inspector:     cliFakeInspector{},
+			Selector:      cliFakeSelector{},
+			Watcher:       cliFakeWatcher{},
+			DDNSProvider:  ddnsProv,
+			RelayProvider: cloudProv,
+		}
+		cmd := NewRootCmd(app)
+		cmd.SetArgs(append(args, "--config", cfgPath))
+		err := cmd.ExecuteContext(context.Background())
+		return stdout.String(), err
+	}
+
+	// 1. relay ls shows FAMILY column, dual-stack endpoints, and JSON endpoint_ipv6.
+	out, err := exec("relay", "ls")
+	if err != nil {
+		t.Fatalf("relay ls failed: %v", err)
+	}
+	for _, want := range []string{"FAMILY", "dual->v6", "v6->v4", "203.0.113.10, 2001:db8::10", "2001:db8::99"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("relay ls missing %q:\n%s", want, out)
+		}
+	}
+	outJSON, err := exec("relay", "ls", "--json")
+	if err != nil {
+		t.Fatalf("relay ls --json failed: %v", err)
+	}
+	var rows []relayListRow
+	if err := json.Unmarshal([]byte(outJSON), &rows); err != nil || len(rows) != 3 {
+		t.Fatalf("unmarshal relay ls --json failed: err=%v out=%s", err, outJSON)
+	}
+	rowByName := map[string]relayListRow{}
+	for _, r := range rows {
+		rowByName[r.Name] = r
+	}
+	if rowByName["dual1"].Endpoint != "203.0.113.10" || rowByName["dual1"].EndpointIPv6 != "2001:db8::10" {
+		t.Fatalf("unexpected dual1 row: %+v", rowByName["dual1"])
+	}
+	if rowByName["v6only"].Endpoint != "2001:db8::99" || rowByName["v6only"].EndpointIPv6 != "2001:db8::99" {
+		t.Fatalf("unexpected v6only row: %+v", rowByName["v6only"])
+	}
+
+	// 2. peer conf --relay with IPv6 and dual relays.
+	if _, err := exec("peer", "add", "phone", "--no-sync"); err != nil {
+		t.Fatalf("peer add failed: %v", err)
+	}
+	out, err = exec("peer", "conf", "phone", "--relay", "v6only")
+	if err != nil || !strings.Contains(out, "Endpoint = [2001:db8::99]:51820") {
+		t.Fatalf("peer conf --relay v6only failed: out=%q err=%v", out, err)
+	}
+	out, err = exec("peer", "conf", "phone", "--relay", "dual1")
+	if err != nil || !strings.Contains(out, "Endpoint = 203.0.113.10:51820") {
+		t.Fatalf("peer conf --relay dual1 failed: out=%q err=%v", out, err)
+	}
+
+	// 3. Ad-hoc --ssh defaults to ipv4 -> server.endpoint_family (dual).
+	out, err = exec("relay", "setup", "--ssh", "root@2001:db8::1", "--dry-run")
+	if err != nil || !strings.Contains(out, "family=v4->dual") {
+		t.Fatalf("expected ad-hoc --ssh default family=v4->dual, got out=%q err=%v", out, err)
+	}
+
+	// 4. ddns once --relay-only --dry-run --json must omit "domains".
+	out, err = exec("ddns", "once", "--relay-only", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("ddns once --relay-only --dry-run --json failed: %v", err)
+	}
+	var dryDDNS map[string]any
+	if err := json.Unmarshal([]byte(out), &dryDDNS); err != nil {
+		t.Fatalf("unmarshal ddns dry-run json: %v (%s)", err, out)
+	}
+	if _, exists := dryDDNS["domains"]; exists {
+		t.Fatalf("ddns once --relay-only --dry-run --json should omit domains, got %s", out)
+	}
+
+	// 5. relay use --dry-run previews DDNS targets without mutating state or calling provider.
+	out, err = exec("relay", "use", "v6only", "--dry-run")
+	if err != nil {
+		t.Fatalf("relay use --dry-run failed: %v", err)
+	}
+	if !strings.Contains(out, "v6only (2001:db8::99)") || !strings.Contains(out, "myhost-relay") || !strings.Contains(out, "myhost-v6") {
+		t.Fatalf("unexpected relay use --dry-run output:\n%s", out)
+	}
+	if len(ddnsProv.reqs) != 0 {
+		t.Fatalf("relay use --dry-run should not call DDNS provider, got %d reqs", len(ddnsProv.reqs))
+	}
+	st, err := relay.NewStateStore(relayStatePath).Load()
+	if err != nil || st.ActiveRelay != "" {
+		t.Fatalf("relay use --dry-run should not mutate state: st=%+v err=%v", st, err)
+	}
+
+	// 6. relay use live switches active_relay and publishes matching DDNS records.
+	out, err = exec("relay", "use", "v6only")
+	if err != nil {
+		t.Fatalf("relay use v6only failed: %v", err)
+	}
+	if !strings.Contains(out, "active relay: v6only (2001:db8::99)") {
+		t.Fatalf("unexpected relay use output:\n%s", out)
+	}
+	st, err = relay.NewStateStore(relayStatePath).Load()
+	if err != nil || st.ActiveRelay != "v6only" {
+		t.Fatalf("relay use did not persist active_relay=v6only: st=%+v err=%v", st, err)
+	}
+	if len(ddnsProv.reqs) != 2 || ddnsProv.reqs[0].IPv6 != "2001:db8::99" || ddnsProv.reqs[0].IPv4 != "" {
+		t.Fatalf("unexpected relay use DDNS requests: %+v", ddnsProv.reqs)
+	}
+
+	// 7. relay rotate with --listen-family ipv6 override propagates ipv6 into immediate DDNS publication.
+	ddnsProv.reqs = nil
+	out, err = exec("relay", "rotate", "upcloud", "--listen-family", "ipv6")
+	if err != nil {
+		t.Fatalf("relay rotate --listen-family ipv6 failed: %v", err)
+	}
+	if len(ddnsProv.reqs) < 1 || ddnsProv.reqs[0].Domains[0] != "myhost-relay" || ddnsProv.reqs[0].IPv6 != "2001:db8::50" || ddnsProv.reqs[0].IPv4 != "" {
+		t.Fatalf("expected --listen-family ipv6 override to publish IPv6-only to myhost-relay, got %+v (out=%s)", ddnsProv.reqs, out)
 	}
 }

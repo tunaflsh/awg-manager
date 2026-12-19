@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -176,7 +177,7 @@ func TestDaemonSIGHUPAndDeduplication(t *testing.T) {
 	sel := &fakeSelector{addrs: netwatch.AddressSet{IPv6: "2001:db8::1"}}
 	watch := &fakeWatcher{ch: make(chan struct{}, 4)}
 
-	d := NewDaemon(cfg, provider, resolver, sel, watch, logger)
+	d := NewDaemon(cfg, "ipv6", provider, resolver, sel, watch, logger)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -265,7 +266,7 @@ func TestDaemonRelayDDNSAndStateFileWatch(t *testing.T) {
 	sel := &fakeSelector{addrs: netwatch.AddressSet{IPv6: "2001:db8::1"}}
 	watch := &fakeWatcher{ch: make(chan struct{}, 4)}
 
-	d := NewDaemon(cfg, provider, resolver, sel, watch, logger)
+	d := NewDaemon(cfg, "ipv6", provider, resolver, sel, watch, logger)
 	d.SetRelayStatePath(stateFile)
 	d.SetRelayPollInterval(25 * time.Millisecond)
 	d.SetRelayTargets(func() ([]RelayTarget, error) {
@@ -322,11 +323,184 @@ func TestRunRelaysOnceSkipsTokenWhenNoTargets(t *testing.T) {
 	cfg.Token.Credential = "missing-cred"
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	d := NewDaemon(cfg, NewDuckDNSProvider(), NewTokenResolver(cfg.Token, fakeRunner{}, logger), nil, nil, logger)
+	d := NewDaemon(cfg, "ipv4", NewDuckDNSProvider(), NewTokenResolver(cfg.Token, fakeRunner{}, logger), nil, nil, logger)
 	d.SetRelayTargets(func() ([]RelayTarget, error) { return nil, nil })
 
 	out, err := d.RunRelaysOnce(context.Background(), true)
 	if err != nil || len(out) != 0 {
 		t.Fatalf("RunRelaysOnce with empty targets should not fail on missing token: out=%+v err=%v", out, err)
+	}
+}
+
+func TestDaemonRelayIPv6DualAndChangeDetection(t *testing.T) {
+	type reqRec struct {
+		domains string
+		ip      string
+		ipv6    string
+	}
+	var (
+		mu   sync.Mutex
+		reqs []reqRec
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		mu.Lock()
+		reqs = append(reqs, reqRec{
+			domains: q.Get("domains"),
+			ip:      q.Get("ip"),
+			ipv6:    q.Get("ipv6"),
+		})
+		mu.Unlock()
+		_, _ = w.Write([]byte("OK\n" + q.Get("ip") + "\n" + q.Get("ipv6") + "\nUPDATED\n"))
+	}))
+	defer srv.Close()
+
+	t.Setenv("TEST_V6_DUAL_TOK", "tok-v6-dual")
+	cfg := config.Default().DDNS
+	cfg.Enabled = true
+	cfg.Token.Env = "TEST_V6_DUAL_TOK"
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provider := &DuckDNSProvider{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	resolver := NewTokenResolver(cfg.Token, fakeRunner{}, logger)
+
+	v6Addr := "2001:db8::10"
+	dualV4 := "203.0.113.10"
+	dualV6 := "2001:db8::20"
+
+	d := NewDaemon(cfg, "ipv4", provider, resolver, nil, nil, logger)
+	d.SetRelayTargets(func() ([]RelayTarget, error) {
+		return []RelayTarget{
+			{Name: "v6only", Domains: []string{"myhost-v6"}, IPv6: v6Addr},
+			{Name: "dual1", Domains: []string{"myhost-dual"}, IPv4: dualV4, IPv6: dualV6},
+		}, nil
+	})
+
+	// 1. Initial sync pushes IPv6-only and dual-stack relay records.
+	outcomes, err := d.RunRelaysOnce(context.Background(), false)
+	if err != nil || len(outcomes) != 2 {
+		t.Fatalf("initial RunRelaysOnce = (%+v, %v)", outcomes, err)
+	}
+	if outcomes[0].Skipped || !outcomes[0].Updated || outcomes[1].Skipped || !outcomes[1].Updated {
+		t.Fatalf("expected both targets updated on initial sync: %+v", outcomes)
+	}
+	mu.Lock()
+	if len(reqs) != 2 ||
+		reqs[0] != (reqRec{domains: "myhost-v6", ip: "", ipv6: "2001:db8::10"}) ||
+		reqs[1] != (reqRec{domains: "myhost-dual", ip: "203.0.113.10", ipv6: "2001:db8::20"}) {
+		mu.Unlock()
+		t.Fatalf("unexpected initial requests: %+v", reqs)
+	}
+	mu.Unlock()
+
+	// 2. Unchanged IPs must be skipped with no extra HTTP requests.
+	outcomes, err = d.RunRelaysOnce(context.Background(), false)
+	if err != nil || len(outcomes) != 2 || !outcomes[0].Skipped || !outcomes[1].Skipped {
+		t.Fatalf("unchanged RunRelaysOnce = (%+v, %v)", outcomes, err)
+	}
+	mu.Lock()
+	if len(reqs) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected no HTTP calls when unchanged, got %d", len(reqs))
+	}
+	mu.Unlock()
+
+	// 3. Changing only IPv6 (keeping dual IPv4 identical) must trigger updates on both targets.
+	v6Addr = "2001:db8::11"
+	dualV6 = "2001:db8::21"
+	outcomes, err = d.RunRelaysOnce(context.Background(), false)
+	if err != nil || len(outcomes) != 2 || outcomes[0].Skipped || outcomes[1].Skipped {
+		t.Fatalf("IPv6-changed RunRelaysOnce = (%+v, %v)", outcomes, err)
+	}
+	mu.Lock()
+	if len(reqs) != 4 ||
+		reqs[2] != (reqRec{domains: "myhost-v6", ip: "", ipv6: "2001:db8::11"}) ||
+		reqs[3] != (reqRec{domains: "myhost-dual", ip: "203.0.113.10", ipv6: "2001:db8::21"}) {
+		mu.Unlock()
+		t.Fatalf("unexpected post-change requests: %+v", reqs)
+	}
+	mu.Unlock()
+}
+
+func TestDaemonRunRelayOnly(t *testing.T) {
+	var relayV6 atomic.Value
+	relayV6.Store("2001:db8::100")
+
+	var lastSentV6 atomic.Value
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("domains") != "myhost-relay" {
+			t.Errorf("unexpected domains query: %s", r.URL.RawQuery)
+		}
+		lastSentV6.Store(r.URL.Query().Get("ipv6"))
+		calls.Add(1)
+		_, _ = w.Write([]byte("OK\n\n" + r.URL.Query().Get("ipv6") + "\nUPDATED\n"))
+	}))
+	defer srv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "relays.json")
+	if err := os.WriteFile(stateFile, []byte(`{"active_relay":"v6only"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TEST_RELAY_ONLY_TOK", "tok-relay-only")
+	cfg := config.Default().DDNS
+	cfg.Enabled = true
+	cfg.Domains = nil
+	cfg.RelayDomains = []string{"myhost-relay"}
+	cfg.RefreshInterval = "1h"
+	cfg.RetryInterval = "5s"
+	cfg.Token.Env = "TEST_RELAY_ONLY_TOK"
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provider := &DuckDNSProvider{BaseURL: srv.URL, HTTPClient: srv.Client()}
+	resolver := NewTokenResolver(cfg.Token, fakeRunner{}, logger)
+
+	// Nil selector and watcher must be safe in relay-only mode.
+	d := NewDaemon(cfg, "ipv4", provider, resolver, nil, nil, logger)
+	d.SetRelayStatePath(stateFile)
+	d.SetRelayPollInterval(25 * time.Millisecond)
+	d.SetRelayTargets(func() ([]RelayTarget, error) {
+		return []RelayTarget{{
+			Name:    "v6only",
+			Domains: []string{"myhost-relay"},
+			IPv6:    relayV6.Load().(string),
+		}}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sighup := make(chan os.Signal, 1)
+
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx, sighup) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := lastSentV6.Load(); got != "2001:db8::100" {
+		t.Fatalf("initial relay-only IPv6 = %v, want 2001:db8::100", got)
+	}
+
+	// Update relay state file to trigger a relay-only resync.
+	relayV6.Store("2001:db8::200")
+	time.Sleep(20 * time.Millisecond)
+	if err := os.WriteFile(stateFile, []byte(`{"active_relay":"v6only","rotated":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := lastSentV6.Load(); got != "2001:db8::200" {
+		t.Fatalf("updated relay-only IPv6 = %v, want 2001:db8::200", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("relay-only Daemon.Run exited with error: %v", err)
 	}
 }

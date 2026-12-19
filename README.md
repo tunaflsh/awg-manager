@@ -3,8 +3,8 @@
 CLI and dynamic DNS daemon for running an [AmneziaWG](https://docs.amnezia.org/documentation/amnezia-wg/) VPN host on Linux.
 
 - Manages server keys, peers, obfuscation parameters (`S1`/`S2`/`H1`–`H4`, optional `S3`/`S4`/`I1`–`I5`), and live `awg syncconf` updates.
-- Exports client configs and terminal/PNG QR codes (direct or via an external IPv4→IPv6 UDP relay).
-- Includes a Netlink-driven DuckDNS daemon, runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync), and direct SSH provisioning/diffing for `realm` UDP relay VPSes.
+- Exports client configs and terminal/PNG QR codes (direct or via an external UDP relay).
+- Includes a Netlink-driven DuckDNS daemon, runtime host setup (`firewalld`, NetworkManager IPv6 token, `awg0` sync), and direct SSH provisioning/diffing/rotation for `realm` UDP relay VPSes (IPv4, IPv6, or dual-stack on either side).
 
 ## Requirements
 
@@ -75,11 +75,15 @@ Then enable the system unit (or `--user` for interactive `pass`/GPG setups):
 sudo systemctl enable --now awg-manager-ddns.service
 ```
 
-### IPv4-to-IPv6 UDP Relay VPS & Rotation
+### UDP Relay VPS & Rotation (IPv4 / IPv6 / Dual-Stack)
 
-If your home host only has public IPv6 and clients connect from IPv4-only networks, declare static and/or on-demand cloud relay VPSes in `config.toml`, and optionally publish the active relay's IPv4 to a dedicated DuckDNS subdomain so clients never need to re-import configs when rotating IPs:
+Declare static and/or on-demand cloud relay VPSes in `config.toml` to forward UDP traffic between any IPv4/IPv6/dual-stack client side (`listen_family`, default `"ipv4"`) and upstream side (`remote_family`, inherits `server.endpoint_family`), and optionally publish the active relay's address(es) to a dedicated DuckDNS subdomain so clients never need to re-import configs when rotating IPs:
 
 ```toml
+[server]
+endpoint = "myhost.duckdns.org"
+endpoint_family = "ipv6"           # "ipv4" (default), "ipv6", or "dual" (also drives host DDNS)
+
 [ddns]
 enabled = true
 domains = ["myhost"]
@@ -87,13 +91,17 @@ relay_domains = ["myhost-relay"]
 
 [relays.vps1]
 endpoint = "203.0.113.10"
+# endpoint_ipv6 = "2001:db8::10"   # optional for static dual-stack relays
 ports = [51820, 443]
+listen_family = "ipv4"             # optional, default: "ipv4"
+# remote_family = "ipv6"           # optional; inherits server.endpoint_family
 ssh = "root@2001:db8::1"
 
 [relays.upcloud]
 provider = "upcloud"
 zone = "se-sto1"
 ports = [51820, 443]
+listen_family = "ipv4"
 ssh_public_key = "~/.ssh/id_ed25519.pub"
 ssh_identity = "~/.ssh/id_ed25519"
 ```
@@ -142,14 +150,14 @@ awg-manager [-c/--config PATH] [--dry-run] [--json] <command>
   peer conf <name>      Print or write (-o) client config (--relay <name|active|ddns>, --endpoint, --port)
   peer qr <name>        Print terminal QR or --png [-o FILE] (--relay <name|active|ddns>, --endpoint, --port)
 
-  relay ls              List configured IPv4-to-IPv6 UDP relays and active cloud instances
+  relay ls              List configured UDP relays and active cloud instances
   relay setup [name]    Provision and reconcile a Debian/Ubuntu relay VPS over SSH
   relay diff [name]     Inspect a relay VPS and diff live files/services against desired config
   relay rotate <name>   Create/provision/verify a fresh cloud relay, publish DDNS, and destroy old VM
-  relay use <name>      Switch the active relay and publish its IPv4 to relay DDNS
+  relay use <name>      Switch the active relay and publish its IP(s) to relay DDNS
   relay down <name>     Destroy a managed cloud relay VM + disk and fall back active DDNS
 
-  ddns run              Run the DDNS daemon (syncs host IPv6/IPv4 and active relay IPv4)
+  ddns run              Run the DDNS daemon (syncs host IPv6/IPv4 and active relay IP(s))
   ddns once             Perform a single DDNS update (--relay-only for relay domains only)
   ddns status           Show DDNS config, detected IP(s), and active relay DDNS targets
 

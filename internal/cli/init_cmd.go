@@ -99,6 +99,7 @@ network, or systemd state; run "sudo awg-manager setup" after reviewing the file
 	cmd.Flags().IntVar(&opts.ListenPort, "port", def.Server.ListenPort, "UDP listen port")
 	cmd.Flags().IntVar(&opts.MTU, "mtu", def.Server.MTU, "interface MTU")
 	cmd.Flags().StringVar(&opts.Endpoint, "endpoint", "vpn.example.org", "public endpoint hostname or IP")
+	cmd.Flags().StringVar(&opts.EndpointFamily, "endpoint-family", def.Server.EndpointFamily, "outer transport IP family of server.endpoint: ipv4, ipv6, or dual")
 	cmd.Flags().StringVar(&opts.StateDir, "state-dir", def.Server.StateDir, "machine-local state directory")
 	cmd.Flags().StringVar(&opts.AWGDir, "awg-dir", def.Server.AWGDir, "directory for rendered awg-quick configs")
 	cmd.Flags().StringVar(&opts.Firewall, "firewall", def.Host.Firewall, "firewall backend (firewalld or none)")

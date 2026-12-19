@@ -74,7 +74,7 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 		return nil, err
 	}
 
-	providerName := strings.TrimSpace(opts.RelayCfg.Provider)
+	providerName := strings.ToLower(strings.TrimSpace(opts.RelayCfg.Provider))
 	res := &RotateResult{
 		RelayName: opts.RelayName,
 		Provider:  providerName,
@@ -84,6 +84,12 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 	// Static relay (no cloud provider): simply activate it in runtime state.
 	if providerName == "" {
 		ep := strings.TrimSpace(opts.RelayCfg.Endpoint)
+		if validatedRelay.ListenFamily == "ipv6" && strings.TrimSpace(opts.RelayCfg.EndpointIPv6) != "" {
+			ep = strings.TrimSpace(opts.RelayCfg.EndpointIPv6)
+		}
+		if ep == "" {
+			ep = strings.TrimSpace(opts.RelayCfg.EndpointIPv6)
+		}
 		if ep == "" {
 			return nil, fmt.Errorf("relay %q has no endpoint configured", opts.RelayName)
 		}
@@ -167,13 +173,13 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 			steps = append(steps, fmt.Sprintf("create %s server in zone %s (plan=%s, os=%s)", provider.Name(), zone, plan, osName))
 		}
 		steps = append(steps,
-			fmt.Sprintf("wait for SSH on root@<NEW_IPV6> (port %d)", validatedRelay.SSHPort),
-			fmt.Sprintf("awg-manager relay setup -> upstream %s ports %s", net.JoinHostPort(validatedRelay.RemoteHost, strconv.Itoa(validatedRelay.RemotePort)), FormatPorts(validatedRelay.Ports)),
+			fmt.Sprintf("wait for SSH on root@<NEW_IP> (port %d)", validatedRelay.SSHPort),
+			fmt.Sprintf("awg-manager relay setup -> upstream %s ports %s family=%s", net.JoinHostPort(validatedRelay.RemoteHost, strconv.Itoa(validatedRelay.RemotePort)), FormatPorts(validatedRelay.Ports), FormatFamilyArrow(validatedRelay.ListenFamily, validatedRelay.RemoteFamily)),
 			"awg-manager relay diff (verify realm.service active and zero drift)",
 			fmt.Sprintf("record active_relay = %q in %s", opts.RelayName, opts.StateStore.Path()),
 		)
 		if oldInst != nil && !opts.KeepOld {
-			steps = append(steps, fmt.Sprintf("delete previous %s server %s (%s)", oldInst.Provider, oldInst.ServerID, oldInst.IPv4))
+			steps = append(steps, fmt.Sprintf("delete previous %s server %s (%s)", oldInst.Provider, oldInst.ServerID, FormatDDNSAddrs(oldInst.IPv4, oldInst.IPv6)))
 		}
 		res.PlannedSteps = steps
 		return res, nil
@@ -209,6 +215,28 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 			return fmt.Errorf("%w (rollback delete of %s ALSO failed: %v; run `awg-manager relay down %s`)", cause, newInst.ServerID, delErr, key)
 		}
 		return cause
+	}
+
+	var activeEndpoint string
+	switch validatedRelay.ListenFamily {
+	case "ipv4":
+		activeEndpoint = strings.TrimSpace(newInst.IPv4)
+		if activeEndpoint == "" {
+			return nil, rollbackNew(fmt.Errorf("created %s server %s has no public IPv4 address for listen_family=%q", provider.Name(), newInst.ServerID, validatedRelay.ListenFamily))
+		}
+	case "ipv6":
+		activeEndpoint = strings.TrimSpace(newInst.IPv6)
+		if activeEndpoint == "" {
+			return nil, rollbackNew(fmt.Errorf("created %s server %s has no public IPv6 address for listen_family=%q", provider.Name(), newInst.ServerID, validatedRelay.ListenFamily))
+		}
+	case "dual":
+		activeEndpoint = strings.TrimSpace(newInst.IPv4)
+		if activeEndpoint == "" {
+			activeEndpoint = strings.TrimSpace(newInst.IPv6)
+		}
+		if activeEndpoint == "" {
+			return nil, rollbackNew(fmt.Errorf("created %s server %s has no public IPv4 or IPv6 address for listen_family=%q", provider.Name(), newInst.ServerID, validatedRelay.ListenFamily))
+		}
 	}
 
 	if disableFW {
@@ -259,11 +287,11 @@ func Rotate(ctx context.Context, runner sysutil.Runner, opts RotateOptions) (*Ro
 	}
 
 	res.Instance = &newInst
-	res.ActiveEndpoint = newInst.IPv4
+	res.ActiveEndpoint = activeEndpoint
 	res.Diff = diffRes
 
 	if oldInst != nil && oldInst.ServerID != newInst.ServerID && !opts.KeepOld {
-		logf(opts.Log, "==> Destroying previous %s VM %s (%s)...", oldInst.Provider, oldInst.ServerID, oldInst.IPv4)
+		logf(opts.Log, "==> Destroying previous %s VM %s (%s)...", oldInst.Provider, oldInst.ServerID, FormatDDNSAddrs(oldInst.IPv4, oldInst.IPv6))
 		oldProv := provider
 		if oldInst.Provider != "" && oldInst.Provider != provider.Name() {
 			if p, lookupErr := LookupProvider(oldInst.Provider); lookupErr == nil {
@@ -335,7 +363,7 @@ func Down(ctx context.Context, runner sysutil.Runner, opts DownOptions) (*DownRe
 
 	if opts.DryRun {
 		steps := []string{
-			fmt.Sprintf("delete %s server %s (%s, zone=%s) and attached storage", inst.Provider, inst.ServerID, inst.IPv4, inst.Zone),
+			fmt.Sprintf("delete %s server %s (%s, zone=%s) and attached storage", inst.Provider, inst.ServerID, FormatDDNSAddrs(inst.IPv4, inst.IPv6), inst.Zone),
 			fmt.Sprintf("remove %q from %s (active_relay -> %q)", opts.RelayName, opts.StateStore.Path(), nextActive),
 		}
 		return &DownResult{
@@ -356,7 +384,7 @@ func Down(ctx context.Context, runner sysutil.Runner, opts DownOptions) (*DownRe
 		}
 	}
 
-	logf(opts.Log, "==> Destroying %s server %s (%s) and storage...", inst.Provider, inst.ServerID, inst.IPv4)
+	logf(opts.Log, "==> Destroying %s server %s (%s) and storage...", inst.Provider, inst.ServerID, FormatDDNSAddrs(inst.IPv4, inst.IPv6))
 	if err := provider.DeleteServer(ctx, runner, inst.ServerID); err != nil {
 		return nil, err
 	}

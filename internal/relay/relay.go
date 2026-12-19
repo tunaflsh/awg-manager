@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,11 +16,13 @@ import (
 
 var safeHostRe = regexp.MustCompile(`^[a-zA-Z0-9._:-]+$`)
 
-// Options configures the desired state of a realm IPv4-to-IPv6 UDP relay VPS.
+// Options configures the desired state of a realm UDP relay VPS (any IPv4/IPv6/dual combination).
 type Options struct {
 	RemoteHost       string
 	RemotePort       int
 	Ports            []int
+	ListenFamily     string // "ipv4" (default), "ipv6", or "dual"
+	RemoteFamily     string // "ipv4" (default), "ipv6", or "dual"
 	SSHPort          int
 	UDPTimeout       int
 	SkipSSHHardening bool
@@ -51,6 +54,32 @@ func (o Options) Validate() (Options, error) {
 		}
 		seen[p] = struct{}{}
 	}
+	o.ListenFamily = strings.ToLower(strings.TrimSpace(o.ListenFamily))
+	if o.ListenFamily == "" {
+		o.ListenFamily = "ipv4"
+	}
+	switch o.ListenFamily {
+	case "ipv4", "ipv6", "dual":
+	default:
+		return o, fmt.Errorf("listen family %q must be one of: ipv4, ipv6, dual", o.ListenFamily)
+	}
+	o.RemoteFamily = strings.ToLower(strings.TrimSpace(o.RemoteFamily))
+	if o.RemoteFamily == "" {
+		o.RemoteFamily = "ipv4"
+	}
+	switch o.RemoteFamily {
+	case "ipv4", "ipv6", "dual":
+	default:
+		return o, fmt.Errorf("remote family %q must be one of: ipv4, ipv6, dual", o.RemoteFamily)
+	}
+	if addr, err := netip.ParseAddr(o.RemoteHost); err == nil {
+		if addr.Is4() && o.RemoteFamily == "ipv6" {
+			return o, fmt.Errorf("remote_family is %q but remote host %q is an IPv4 address", o.RemoteFamily, o.RemoteHost)
+		}
+		if addr.Is6() && o.RemoteFamily == "ipv4" {
+			return o, fmt.Errorf("remote_family is %q but remote host %q is an IPv6 address", o.RemoteFamily, o.RemoteHost)
+		}
+	}
 	if o.SSHPort == 0 {
 		o.SSHPort = 22
 	}
@@ -64,6 +93,23 @@ func (o Options) Validate() (Options, error) {
 		return o, fmt.Errorf("udp timeout %d must be between 10 and 86400 seconds", o.UDPTimeout)
 	}
 	return o, nil
+}
+
+// FormatFamilyArrow returns a compact label such as "v4->v6" or "dual->v4".
+func FormatFamilyArrow(listenFamily, remoteFamily string) string {
+	short := func(f string) string {
+		switch strings.ToLower(strings.TrimSpace(f)) {
+		case "ipv4":
+			return "v4"
+		case "ipv6":
+			return "v6"
+		case "dual":
+			return "dual"
+		default:
+			return f
+		}
+	}
+	return short(listenFamily) + "->" + short(remoteFamily)
 }
 
 // FormatPorts joins ports as a comma-separated list (e.g. "51820,443").
@@ -90,15 +136,23 @@ func RenderFiles(raw Options) ([]ManagedFile, error) {
 		return nil, err
 	}
 
+	dnsMode := "ipv6_only"
+	switch o.RemoteFamily {
+	case "ipv4":
+		dnsMode = "ipv4_only"
+	case "dual":
+		dnsMode = "ipv4_and_ipv6"
+	}
+
 	var realmCfg strings.Builder
 	fmt.Fprintf(&realmCfg, `[log]
 level = "warn"
 output = "stdout"
 
 [dns]
-mode = "ipv6_only"
+mode = %q
 protocol = "tcp_and_udp"
-nameservers = ["1.1.1.1:53", "9.9.9.9:53", "8.8.8.8:53"]
+nameservers = ["1.1.1.1:53", "9.9.9.9:53", "[2606:4700:4700::1111]:53", "[2620:fe::fe]:53"]
 min_ttl = 60
 max_ttl = 300
 cache_size = 64
@@ -107,18 +161,28 @@ cache_size = 64
 no_tcp = true
 use_udp = true
 udp_timeout = %d
-`, o.UDPTimeout)
+`, dnsMode, o.UDPTimeout)
+	switch o.ListenFamily {
+	case "ipv6":
+		realmCfg.WriteString("ipv6_only = true\n")
+	case "dual":
+		realmCfg.WriteString("ipv6_only = false\n")
+	}
 	remoteAddr := net.JoinHostPort(o.RemoteHost, strconv.Itoa(o.RemotePort))
+	listenBind := "0.0.0.0"
+	if o.ListenFamily == "ipv6" || o.ListenFamily == "dual" {
+		listenBind = "[::]"
+	}
 	for _, p := range o.Ports {
 		fmt.Fprintf(&realmCfg, `
 [[endpoints]]
-listen = "0.0.0.0:%d"
+listen = "%s:%d"
 remote = %q
-`, p, remoteAddr)
+`, listenBind, p, remoteAddr)
 	}
 
 	realmService := `[Unit]
-Description=Realm IPv4-to-IPv6 UDP Relay for AmneziaWG
+Description=Realm UDP Relay for AmneziaWG
 After=network-online.target
 Wants=network-online.target
 
@@ -137,35 +201,10 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 `
 
-	ddnsWatchScript := fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-HOST=%q
-STATE="/run/realm-ddns-last-v6"
-
-CURRENT=$(dig +short +time=3 +tries=2 AAAA "$HOST" @1.1.1.1 | grep -E '^[0-9a-fA-F:]+$' | head -n1 || true)
-if [ -z "$CURRENT" ]; then
-  CURRENT=$(dig +short +time=3 +tries=2 AAAA "$HOST" @9.9.9.9 | grep -E '^[0-9a-fA-F:]+$' | head -n1 || true)
-fi
-if [ -z "$CURRENT" ]; then
-  exit 0
-fi
-
-PREV=""
-if [ -f "$STATE" ]; then
-  PREV=$(cat "$STATE")
-fi
-
-if [ "$CURRENT" != "$PREV" ]; then
-  printf '%%s\n' "$CURRENT" >"$STATE"
-  if [ -n "$PREV" ]; then
-    logger -t realm-ddns-watch "$HOST IPv6 changed ($PREV -> $CURRENT); restarting realm.service"
-    systemctl restart realm.service
-  fi
-fi
-`, o.RemoteHost)
+	ddnsWatchScript := renderDDNSWatchScript(o)
 
 	ddnsWatchService := `[Unit]
-Description=Watch remote AAAA record and restart realm on IPv6 prefix rotation
+Description=Watch remote DNS record and restart realm on upstream IP change
 After=network-online.target
 
 [Service]
@@ -174,7 +213,7 @@ ExecStart=/usr/local/sbin/realm-ddns-watch.sh
 `
 
 	ddnsWatchTimer := `[Unit]
-Description=Periodically check remote AAAA record for realm UDP relay
+Description=Periodically check remote DNS record for realm UDP relay
 
 [Timer]
 OnBootSec=1min
@@ -236,7 +275,7 @@ table inet filter {
         # SSH management
         tcp dport %d accept
 
-        # AmneziaWG IPv4->IPv6 UDP relay ports
+        # AmneziaWG UDP relay ports
         udp dport { %s } accept
     }
 
@@ -257,6 +296,68 @@ table inet filter {
 	}
 
 	return files, nil
+}
+
+func renderDDNSWatchScript(o Options) string {
+	if _, err := netip.ParseAddr(o.RemoteHost); err == nil {
+		return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+printf '%%s\n' %q >/run/realm-ddns-last-addr
+`, o.RemoteHost)
+	}
+
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+HOST=%q
+FAMILY=%q
+STATE="/run/realm-ddns-last-addr"
+
+resolve_record() {
+  local rr="$1" regex="$2"
+  for ns in 1.1.1.1 9.9.9.9 2606:4700:4700::1111 2620:fe::fe; do
+    val=$(dig +short +time=3 +tries=2 "$rr" "$HOST" "@$ns" 2>/dev/null | grep -E "$regex" | head -n1 || true)
+    if [ -n "$val" ]; then
+      printf '%%s' "$val"
+      return 0
+    fi
+  done
+  return 0
+}
+
+CURRENT=""
+case "$FAMILY" in
+  ipv6)
+    CURRENT=$(resolve_record AAAA '^[0-9a-fA-F:]+$')
+    ;;
+  ipv4)
+    CURRENT=$(resolve_record A '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+    ;;
+  dual)
+    V6=$(resolve_record AAAA '^[0-9a-fA-F:]+$')
+    V4=$(resolve_record A '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+    if [ -n "$V6" ] || [ -n "$V4" ]; then
+      CURRENT="${V6}|${V4}"
+    fi
+    ;;
+esac
+
+if [ -z "$CURRENT" ]; then
+  exit 0
+fi
+
+PREV=""
+if [ -f "$STATE" ]; then
+  PREV=$(cat "$STATE")
+fi
+
+if [ "$CURRENT" != "$PREV" ]; then
+  printf '%%s\n' "$CURRENT" >"$STATE"
+  if [ -n "$PREV" ]; then
+    logger -t realm-ddns-watch "$HOST ($FAMILY) changed ($PREV -> $CURRENT); restarting realm.service"
+    systemctl restart realm.service
+  fi
+fi
+`, o.RemoteHost, o.RemoteFamily)
 }
 
 // TargetOptions identifies the SSH connection to a relay VPS.
@@ -447,7 +548,11 @@ systemctl enable --now nftables
 nft -f /etc/nftables.conf
 `)
 	}
-	b.WriteString(`systemctl daemon-reload
+	verifyServices := "realm.service realm-ddns-watch.timer"
+	if !o.SkipFirewall {
+		verifyServices = "realm.service nftables.service realm-ddns-watch.timer"
+	}
+	fmt.Fprintf(&b, `systemctl daemon-reload
 systemctl enable realm.service realm-ddns-watch.timer
 systemctl restart realm.service
 systemctl start realm-ddns-watch.timer
@@ -455,11 +560,11 @@ systemctl start realm-ddns-watch.timer
 
 sleep 1
 echo "=== 5. Verify ==="
-systemctl is-active realm.service nftables.service realm-ddns-watch.timer || true
+systemctl is-active %s || true
 ss -lunp
-echo -n "Resolved IPv6 target: "
-cat /run/realm-ddns-last-v6 2>/dev/null || echo "(unresolved)"
-`)
+echo -n "Resolved remote target: "
+cat /run/realm-ddns-last-addr 2>/dev/null || echo "(unresolved)"
+`, verifyServices)
 
 	return b.String(), files, nil
 }
@@ -513,7 +618,7 @@ type FileDiff struct {
 type LiveStatus struct {
 	RealmVersion   string            `json:"realm_version,omitempty"`
 	Services       map[string]string `json:"services,omitempty"`
-	ResolvedIPv6   string            `json:"resolved_ipv6,omitempty"`
+	ResolvedRemote string            `json:"resolved_remote,omitempty"`
 	ListeningPorts []string          `json:"listening_udp,omitempty"`
 }
 
@@ -565,7 +670,7 @@ fi
 for svc in %s; do
   printf 'SVC:%%s:%%s\n' "$svc" "$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
 done
-printf 'RESOLVED_V6:%%s\n' "$(cat /run/realm-ddns-last-v6 2>/dev/null || true)"
+printf 'RESOLVED_REMOTE:%%s\n' "$(cat /run/realm-ddns-last-addr 2>/dev/null || cat /run/realm-ddns-last-v6 2>/dev/null || true)"
 ss -lunH 2>/dev/null | awk '{print "UDP_LISTEN:" $4}' || true
 `, probeServices)
 
@@ -611,8 +716,8 @@ func parseDiffOutput(target string, desired []ManagedFile, requireFirewall bool,
 			if name, st, ok := strings.Cut(rest, ":"); ok {
 				live.Services[name] = strings.TrimSpace(st)
 			}
-		case strings.HasPrefix(line, "RESOLVED_V6:"):
-			live.ResolvedIPv6 = strings.TrimSpace(strings.TrimPrefix(line, "RESOLVED_V6:"))
+		case strings.HasPrefix(line, "RESOLVED_REMOTE:"):
+			live.ResolvedRemote = strings.TrimSpace(strings.TrimPrefix(line, "RESOLVED_REMOTE:"))
 		case strings.HasPrefix(line, "UDP_LISTEN:"):
 			addr := strings.TrimSpace(strings.TrimPrefix(line, "UDP_LISTEN:"))
 			if addr != "" {

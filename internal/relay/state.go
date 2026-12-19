@@ -36,7 +36,7 @@ type ManagedInstance struct {
 	Zone      string    `json:"zone,omitempty"`
 	Plan      string    `json:"plan,omitempty"`
 	OS        string    `json:"os,omitempty"`
-	IPv4      string    `json:"ipv4"`
+	IPv4      string    `json:"ipv4,omitempty"`
 	IPv6      string    `json:"ipv6,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -163,7 +163,7 @@ func DefaultRelayName(cfg *config.Config) string {
 	var staticNames []string
 	for _, name := range cfg.RelayNames() {
 		r := cfg.Relays[name]
-		if strings.TrimSpace(r.Provider) == "" && strings.TrimSpace(r.Endpoint) != "" {
+		if strings.TrimSpace(r.Provider) == "" && (strings.TrimSpace(r.Endpoint) != "" || strings.TrimSpace(r.EndpointIPv6) != "") {
 			staticNames = append(staticNames, name)
 		}
 	}
@@ -182,34 +182,102 @@ func ActiveRelayName(cfg *config.Config, st *RuntimeState) string {
 	return DefaultRelayName(cfg)
 }
 
-// EffectiveEndpoint returns the live endpoint host for relay name: the running
-// ManagedInstance IPv4 if present in runtime state, otherwise the static config endpoint.
+// EffectiveEndpoint returns the preferred client-facing endpoint host for relay name,
+// honoring listen_family ("ipv6" prefers IPv6; "ipv4"/"dual" prefer IPv4).
 func EffectiveEndpoint(cfg *config.Config, st *RuntimeState, name string) string {
+	preferV6 := false
+	if cfg != nil {
+		if r, ok := cfg.Relays[name]; ok && r.EffectiveListenFamily() == "ipv6" {
+			preferV6 = true
+		}
+	}
 	if st != nil {
-		if inst, ok := st.Instances[name]; ok && strings.TrimSpace(inst.IPv4) != "" {
-			return strings.TrimSpace(inst.IPv4)
+		if inst, ok := st.Instances[name]; ok {
+			if preferV6 {
+				if v6 := strings.TrimSpace(inst.IPv6); v6 != "" {
+					return v6
+				}
+			}
+			if v4 := strings.TrimSpace(inst.IPv4); v4 != "" {
+				return v4
+			}
+			if v6 := strings.TrimSpace(inst.IPv6); v6 != "" {
+				return v6
+			}
 		}
 	}
 	if cfg != nil {
 		if r, ok := cfg.Relays[name]; ok {
-			return strings.TrimSpace(r.Endpoint)
+			if preferV6 {
+				if v6 := strings.TrimSpace(r.EndpointIPv6); v6 != "" {
+					return v6
+				}
+			}
+			if ep := strings.TrimSpace(r.Endpoint); ep != "" {
+				return ep
+			}
+			if v6 := strings.TrimSpace(r.EndpointIPv6); v6 != "" {
+				return v6
+			}
 		}
 	}
 	return ""
 }
 
-// EffectiveIPv4 returns the relay's IPv4 address if it resolves to a literal IPv4
-// (either from a live ManagedInstance or a literal IPv4 static endpoint).
-func EffectiveIPv4(cfg *config.Config, st *RuntimeState, name string) (string, bool) {
-	ep := EffectiveEndpoint(cfg, st, name)
-	if ep == "" {
-		return "", false
+// EffectiveIPs returns the literal IPv4 and/or IPv6 addresses available for relay name.
+func EffectiveIPs(cfg *config.Config, st *RuntimeState, name string) (ipv4, ipv6 string) {
+	if st != nil {
+		if inst, ok := st.Instances[name]; ok {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(inst.IPv4)); err == nil && addr.Is4() {
+				ipv4 = addr.String()
+			}
+			if addr, err := netip.ParseAddr(strings.TrimSpace(inst.IPv6)); err == nil && addr.Is6() {
+				ipv6 = addr.String()
+			}
+			if ipv4 != "" || ipv6 != "" {
+				return ipv4, ipv6
+			}
+		}
 	}
-	addr, err := netip.ParseAddr(ep)
-	if err != nil || !addr.Is4() {
-		return "", false
+	if cfg != nil {
+		if r, ok := cfg.Relays[name]; ok {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(r.Endpoint)); err == nil {
+				if addr.Is4() {
+					ipv4 = addr.String()
+				} else if addr.Is6() {
+					ipv6 = addr.String()
+				}
+			}
+			if ipv6 == "" {
+				if addr, err := netip.ParseAddr(strings.TrimSpace(r.EndpointIPv6)); err == nil && addr.Is6() {
+					ipv6 = addr.String()
+				}
+			}
+		}
 	}
-	return addr.String(), true
+	return ipv4, ipv6
+}
+
+// EffectiveDDNSAddrs returns the IPv4 and/or IPv6 addresses to publish for relay name
+// according to its configured listen_family ("ipv4" -> A only, "ipv6" -> AAAA only, "dual" -> A + AAAA).
+func EffectiveDDNSAddrs(cfg *config.Config, st *RuntimeState, name string) (ipv4, ipv6 string, ok bool) {
+	v4, v6 := EffectiveIPs(cfg, st, name)
+	var lf string
+	if cfg != nil {
+		if r, exists := cfg.Relays[name]; exists {
+			lf = r.EffectiveListenFamily()
+		}
+	}
+	switch lf {
+	case "ipv4":
+		return v4, "", v4 != ""
+	case "ipv6":
+		return "", v6, v6 != ""
+	case "dual":
+		return v4, v6, v4 != "" || v6 != ""
+	default:
+		return "", "", false
+	}
 }
 
 // EffectiveSSHTarget returns the SSH target for relay name: live ManagedInstance
@@ -230,22 +298,38 @@ func EffectiveSSHTarget(cfg *config.Config, st *RuntimeState, name string) strin
 			if ep := strings.TrimSpace(r.Endpoint); ep != "" {
 				return "root@" + ep
 			}
+			if ep6 := strings.TrimSpace(r.EndpointIPv6); ep6 != "" {
+				return "root@" + ep6
+			}
 		}
 	}
 	return ""
 }
 
-// DDNSTarget describes one relay DNS mapping to publish via DDNS (A record only).
+// DDNSTarget describes one relay DNS mapping to publish via DDNS (A, AAAA, or both per listen_family).
 type DDNSTarget struct {
 	RelayName string   `json:"relay_name"`
 	Domains   []string `json:"domains"`
-	IPv4      string   `json:"ipv4"`
+	IPv4      string   `json:"ipv4,omitempty"`
+	IPv6      string   `json:"ipv6,omitempty"`
+}
+
+// FormatDDNSAddrs formats non-empty IPv4/IPv6 addresses for display (e.g. "203.0.113.10" or "203.0.113.10, 2001:db8::1").
+func FormatDDNSAddrs(ipv4, ipv6 string) string {
+	switch {
+	case ipv4 != "" && ipv6 != "":
+		return ipv4 + ", " + ipv6
+	case ipv4 != "":
+		return ipv4
+	default:
+		return ipv6
+	}
 }
 
 // ResolveDDNSTargets computes all relay DDNS targets to publish from config + runtime state:
-//  1. [ddns].relay_domains -> IPv4 of the currently active relay (state.ActiveRelay, ddns.relay_default,
-//     or the sole configured static relay). Silently skipped when no active relay or running IPv4 exists.
-//  2. Per-relay [relays.<name>].ddns_domains -> IPv4 of that relay (if literal IPv4 is available).
+//  1. [ddns].relay_domains -> IP(s) of the currently active relay (state.ActiveRelay, ddns.relay_default,
+//     or the sole configured static relay) filtered by its listen_family. Silently skipped when no active relay or running IP exists.
+//  2. Per-relay [relays.<name>].ddns_domains -> IP(s) of that relay filtered by its listen_family.
 func ResolveDDNSTargets(cfg *config.Config, st *RuntimeState) ([]DDNSTarget, error) {
 	if cfg == nil {
 		return nil, nil
@@ -255,16 +339,24 @@ func ResolveDDNSTargets(cfg *config.Config, st *RuntimeState) ([]DDNSTarget, err
 	if len(cfg.DDNS.RelayDomains) > 0 {
 		active := ActiveRelayName(cfg, st)
 		if active != "" {
-			if ip4, ok := EffectiveIPv4(cfg, st, active); ok {
+			if v4, v6, ok := EffectiveDDNSAddrs(cfg, st, active); ok {
 				doms := make([]string, len(cfg.DDNS.RelayDomains))
 				copy(doms, cfg.DDNS.RelayDomains)
 				targets = append(targets, DDNSTarget{
 					RelayName: active,
 					Domains:   doms,
-					IPv4:      ip4,
+					IPv4:      v4,
+					IPv6:      v6,
 				})
-			} else if r, exists := cfg.Relays[active]; exists && strings.TrimSpace(r.Provider) == "" {
-				return nil, fmt.Errorf("active static relay %q endpoint %q is not an IPv4 address for ddns.relay_domains", active, r.Endpoint)
+			} else if r, exists := cfg.Relays[active]; exists {
+				if strings.TrimSpace(r.Provider) == "" {
+					return nil, fmt.Errorf("active static relay %q has no %s address to publish to ddns.relay_domains", active, r.EffectiveListenFamily())
+				}
+				if st != nil {
+					if _, running := st.Instances[active]; running {
+						return nil, fmt.Errorf("active cloud relay %q is running but has no %s address to publish to ddns.relay_domains", active, r.EffectiveListenFamily())
+					}
+				}
 			}
 		}
 	}
@@ -274,12 +366,17 @@ func ResolveDDNSTargets(cfg *config.Config, st *RuntimeState) ([]DDNSTarget, err
 		if len(r.DDNSDomains) == 0 {
 			continue
 		}
-		ip4, ok := EffectiveIPv4(cfg, st, name)
+		v4, v6, ok := EffectiveDDNSAddrs(cfg, st, name)
 		if !ok {
 			if strings.TrimSpace(r.Provider) == "" {
-				return nil, fmt.Errorf("static relay %q endpoint %q is not an IPv4 address for relays.%s.ddns_domains", name, r.Endpoint, name)
+				return nil, fmt.Errorf("static relay %q has no %s address to publish to relays.%s.ddns_domains", name, r.EffectiveListenFamily(), name)
 			}
-			// A dynamic cloud relay that isn't currently running has no IPv4 to publish; skip cleanly.
+			if st != nil {
+				if _, running := st.Instances[name]; running {
+					return nil, fmt.Errorf("cloud relay %q is running but has no %s address to publish to relays.%s.ddns_domains", name, r.EffectiveListenFamily(), name)
+				}
+			}
+			// A dynamic cloud relay that isn't currently running has no IP to publish; skip cleanly.
 			continue
 		}
 		doms := make([]string, len(r.DDNSDomains))
@@ -287,7 +384,8 @@ func ResolveDDNSTargets(cfg *config.Config, st *RuntimeState) ([]DDNSTarget, err
 		targets = append(targets, DDNSTarget{
 			RelayName: name,
 			Domains:   doms,
-			IPv4:      ip4,
+			IPv4:      v4,
+			IPv6:      v6,
 		})
 	}
 

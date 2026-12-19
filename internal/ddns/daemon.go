@@ -15,18 +15,20 @@ import (
 
 const defaultRelayPollInterval = 5 * time.Second
 
-// RelayTarget describes one relay DNS record set to publish (IPv4 A record only).
+// RelayTarget describes one relay DNS record set to publish (IPv4 A, IPv6 AAAA, or both).
 type RelayTarget struct {
 	Name    string   `json:"name"`
 	Domains []string `json:"domains"`
-	IPv4    string   `json:"ipv4"`
+	IPv4    string   `json:"ipv4,omitempty"`
+	IPv6    string   `json:"ipv6,omitempty"`
 }
 
 // RelayOutcome records the sync result for a single RelayTarget.
 type RelayOutcome struct {
 	Name    string   `json:"name"`
 	Domains []string `json:"domains"`
-	IPv4    string   `json:"ipv4"`
+	IPv4    string   `json:"ipv4,omitempty"`
+	IPv6    string   `json:"ipv6,omitempty"`
 	Updated bool     `json:"updated"`
 	Skipped bool     `json:"skipped"`
 	Message string   `json:"message"`
@@ -44,6 +46,7 @@ type Outcome struct {
 // Daemon watches kernel address changes and keeps host and relay DDNS records updated.
 type Daemon struct {
 	cfg      config.DDNSConfig
+	ipFamily string
 	provider Provider
 	tokens   *TokenResolver
 	selector netwatch.Selector
@@ -60,9 +63,10 @@ type Daemon struct {
 	lastRelayIPs map[string]string
 }
 
-// NewDaemon constructs a DDNS Daemon.
+// NewDaemon constructs a DDNS Daemon using ipFamily ("ipv4", "ipv6", or "dual"; defaults to "ipv4").
 func NewDaemon(
 	cfg config.DDNSConfig,
+	ipFamily string,
 	provider Provider,
 	tokens *TokenResolver,
 	selector netwatch.Selector,
@@ -72,8 +76,13 @@ func NewDaemon(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	fam := strings.ToLower(strings.TrimSpace(ipFamily))
+	if fam == "" {
+		fam = "ipv4"
+	}
 	return &Daemon{
 		cfg:               cfg,
+		ipFamily:          fam,
 		provider:          provider,
 		tokens:            tokens,
 		selector:          selector,
@@ -84,7 +93,7 @@ func NewDaemon(
 	}
 }
 
-// SetRelayTargets configures a callback returning relay IPv4 targets to publish alongside host DDNS.
+// SetRelayTargets configures a callback returning relay IPv4/IPv6 targets to publish alongside host DDNS.
 func (d *Daemon) SetRelayTargets(fn func() ([]RelayTarget, error)) {
 	d.relayTargetsFn = fn
 }
@@ -117,7 +126,7 @@ func (d *Daemon) ensureToken(ctx context.Context) (string, error) {
 	return d.cachedToken, nil
 }
 
-// RunRelaysOnce publishes only the configured relay DDNS targets (IPv4 A records).
+// RunRelaysOnce publishes only the configured relay DDNS targets (A, AAAA, or both per listen_family).
 // Resolves targets before loading the API token so configs with no active relay targets
 // succeed without requiring credentials.
 func (d *Daemon) RunRelaysOnce(ctx context.Context, force bool) ([]RelayOutcome, error) {
@@ -139,17 +148,21 @@ func (d *Daemon) syncRelays(ctx context.Context, force bool) ([]RelayOutcome, er
 	outcomes := make([]RelayOutcome, 0, len(targets))
 	var errs []error
 	for _, t := range targets {
-		if len(t.Domains) == 0 || strings.TrimSpace(t.IPv4) == "" {
+		v4 := strings.TrimSpace(t.IPv4)
+		v6 := strings.TrimSpace(t.IPv6)
+		if len(t.Domains) == 0 || (v4 == "" && v6 == "") {
 			continue
 		}
 		key := strings.Join(t.Domains, ",")
-		if !force && d.lastRelayIPs[key] == t.IPv4 {
+		valSig := v4 + "|" + v6
+		if !force && d.lastRelayIPs[key] == valSig {
 			outcomes = append(outcomes, RelayOutcome{
 				Name:    t.Name,
 				Domains: t.Domains,
-				IPv4:    t.IPv4,
+				IPv4:    v4,
+				IPv6:    v6,
 				Skipped: true,
-				Message: fmt.Sprintf("unchanged (ipv4=%q)", t.IPv4),
+				Message: fmt.Sprintf("unchanged (ipv4=%q ipv6=%q)", v4, v6),
 			})
 			continue
 		}
@@ -161,7 +174,8 @@ func (d *Daemon) syncRelays(ctx context.Context, force bool) ([]RelayOutcome, er
 		res, err := d.provider.Update(ctx, UpdateRequest{
 			Domains: t.Domains,
 			Token:   tok,
-			IPv4:    t.IPv4,
+			IPv4:    v4,
+			IPv6:    v6,
 		})
 		if err != nil {
 			if errors.Is(err, ErrAuthRejected) {
@@ -170,11 +184,12 @@ func (d *Daemon) syncRelays(ctx context.Context, force bool) ([]RelayOutcome, er
 			errs = append(errs, fmt.Errorf("relay %s (%s): %w", t.Name, key, err))
 			continue
 		}
-		d.lastRelayIPs[key] = t.IPv4
+		d.lastRelayIPs[key] = valSig
 		outcomes = append(outcomes, RelayOutcome{
 			Name:    t.Name,
 			Domains: t.Domains,
-			IPv4:    t.IPv4,
+			IPv4:    v4,
+			IPv6:    v6,
 			Updated: res.Changed,
 			Message: res.Summary,
 		})
@@ -190,7 +205,7 @@ func (d *Daemon) RunOnce(ctx context.Context, force bool) (Outcome, error) {
 	)
 
 	if len(d.cfg.Domains) > 0 {
-		addrs, err := d.selector.Select(d.cfg.IPFamily, d.cfg.Interface, d.cfg.PreferStable())
+		addrs, err := d.selector.Select(d.ipFamily, d.cfg.Interface, d.cfg.PreferStable())
 		if err != nil {
 			hostErr = err
 		} else {
@@ -269,7 +284,7 @@ func (d *Daemon) Run(ctx context.Context, sighupCh <-chan os.Signal) error {
 
 	var changeCh <-chan struct{}
 	if len(d.cfg.Domains) > 0 {
-		ch, err := d.watcher.Watch(ctx, d.cfg.IPFamily, 500*time.Millisecond)
+		ch, err := d.watcher.Watch(ctx, d.ipFamily, 500*time.Millisecond)
 		if err != nil {
 			return fmt.Errorf("start address watcher: %w", err)
 		}
@@ -281,7 +296,7 @@ func (d *Daemon) Run(ctx context.Context, sighupCh <-chan os.Signal) error {
 			"provider", d.provider.Name(),
 			"domains", d.cfg.Domains,
 			"relay_domains", d.cfg.RelayDomains,
-			"ip_family", d.cfg.IPFamily,
+			"endpoint_family", d.ipFamily,
 			"interface", d.cfg.Interface,
 			"refresh_interval", refreshInterval.String(),
 		)
@@ -340,6 +355,7 @@ func (d *Daemon) Run(ctx context.Context, sighupCh <-chan os.Signal) error {
 							"relay", r.Name,
 							"domains", r.Domains,
 							"ipv4", r.IPv4,
+							"ipv6", r.IPv6,
 							"updated", r.Updated,
 							"message", r.Message,
 						)
